@@ -1,0 +1,39 @@
+diff --git a/scripts/build/flags.ts b/scripts/build/flags.ts
+index 36af7c760..24ff6c57f 100644
+--- a/scripts/build/flags.ts
++++ b/scripts/build/flags.ts
+@@ -223,19 +223,8 @@ export const globalFlags: Flag[] = [
+     desc: "FreeBSD: expose BSD typedefs (u_long etc.) in <sys/types.h>",
+   },
+   {
+-    // macOS cross-compile: C++ must see Apple's libc++ from the SDK and
+-    // nothing from the build host. Left to its defaults, clang prefers its
+-    // own toolchain libc++ headers (<llvm>/include/c++/v1) — a newer libc++
+-    // than the OS dylib the SDK's libc++.tbd describes, so compiles pick up
+-    // out-of-line symbols (e.g. std::__hash_memory, added in libc++ 19) that
+-    // Apple's libc++ never exports → undefined symbols at link. On CI images
+-    // with a host GCC install the driver also injects the host's
+-    // /usr/include/c++/N and /usr/include into the search list (the FreeBSD
+-    // block above documents the same behaviour; -nostdlibinc alone did not
+-    // stop it there either), which breaks the SDK headers' #include_next
+-    // chains. So drop every default include dir (-nostdinc) and rebuild the
+-    // exact list Apple's own driver uses: SDK libc++ → clang builtins → SDK
+-    // libc → SDK frameworks. Native darwin builds keep the default search.
++    // use the platform SDK libc++ availability for the deployment target even
++    // with a standalone clang that ships newer libc++ headers.
+     flag: c => [
+       "-nostdinc",
+       "-isystem",
+@@ -247,10 +236,9 @@ export const globalFlags: Flag[] = [
+       "-iframework",
+       join(c.osxSysroot!, "System", "Library", "Frameworks"),
+     ],
+-    when: c =>
+-      c.darwin && c.crossTarget !== undefined && c.osxSysroot !== undefined && c.clangResourceDir !== undefined,
++    when: c => c.darwin && c.osxSysroot !== undefined && c.clangResourceDir !== undefined,
+     lang: "cxx",
+-    desc: "macOS cross: only the SDK's (Apple) libc++/libc/framework headers + clang builtins",
++    desc: "macOS: deployment-aware SDK headers and clang builtins",
+   },
+ 
+   {
