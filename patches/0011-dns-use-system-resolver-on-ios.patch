@@ -1,0 +1,186 @@
+diff --git a/src/jsc/bindings/c-bindings.cpp b/src/jsc/bindings/c-bindings.cpp
+index 51b58d3..90230d0 100644
+--- a/src/jsc/bindings/c-bindings.cpp
++++ b/src/jsc/bindings/c-bindings.cpp
+@@ -1519,6 +1519,24 @@ struct BlobHeader {
+ #include <mach-o/getsect.h>
+ #include <mach-o/ldsyms.h>
+
++// the host executable records the iOS platform even when Bun was built as macOS.
++extern "C" bool BunEmbed__isIOS()
++{
++    static const bool isIOS = [] {
++        auto* header = reinterpret_cast<const mach_header_64*>(_dyld_get_image_header(0));
++        auto* command = reinterpret_cast<const load_command*>(header + 1);
++        for (uint32_t i = 0; i < header->ncmds; ++i) {
++            if (command->cmd == LC_BUILD_VERSION) {
++                auto platform = reinterpret_cast<const build_version_command*>(command)->platform;
++                return platform == PLATFORM_IOS || platform == PLATFORM_IOSSIMULATOR;
++            }
++            command = reinterpret_cast<const load_command*>(reinterpret_cast<const char*>(command) + command->cmdsize);
++        }
++        return false;
++    }();
++    return isIOS;
++}
++
+ extern "C" BlobHeader __attribute__((section("__BUN,__bun"))) BUN_COMPILED = { 0, 0 };
+
+ // An App Store binary may have only one executable segment, so an app built on
+diff --git a/src/runtime/dns_jsc/dns_sd.rs b/src/runtime/dns_jsc/dns_sd.rs
+index aca40f0..096e9bd 100644
+--- a/src/runtime/dns_jsc/dns_sd.rs
++++ b/src/runtime/dns_jsc/dns_sd.rs
+@@ -10,6 +10,7 @@ pub(crate) type DNSServiceProtocol = u32;
+
+ pub(crate) const FLAGS_MORE_COMING: DNSServiceFlags = 0x1;
+ pub(crate) const FLAGS_ADD: DNSServiceFlags = 0x2;
++const FLAGS_FORCE_MULTICAST: DNSServiceFlags = 0x400;
+ const FLAGS_RETURN_INTERMEDIATES: DNSServiceFlags = 0x1000;
+ const FLAGS_SHARE_CONNECTION: DNSServiceFlags = 0x4000;
+ const FLAGS_SUPPRESS_UNUSABLE: DNSServiceFlags = 0x8000;
+@@ -39,12 +40,36 @@ type QueryRecordReply = unsafe extern "C" fn(
+     context: *mut c_void,
+ );
+
++type AddressReply = unsafe extern "C" fn(
++    sd_ref: DNSServiceRef,
++    flags: DNSServiceFlags,
++    interface_index: u32,
++    error_code: DNSServiceErrorType,
++    hostname: *const c_char,
++    address: *const Sockaddr,
++    ttl: u32,
++    context: *mut c_void,
++);
++
++unsafe extern "C" {
++    safe fn BunEmbed__isIOS() -> bool;
++}
++
+ // libsystem_dnssd.dylib is part of the libSystem umbrella and always linked.
+ unsafe extern "C" {
+     fn DNSServiceCreateConnection(sd_ref: *mut DNSServiceRef) -> DNSServiceErrorType;
+     fn DNSServiceRefSockFD(sd_ref: DNSServiceRef) -> c_int;
+     fn DNSServiceProcessResult(sd_ref: DNSServiceRef) -> DNSServiceErrorType;
+     fn DNSServiceRefDeallocate(sd_ref: DNSServiceRef);
++    fn DNSServiceGetAddrInfo(
++        sd_ref: *mut DNSServiceRef,
++        flags: DNSServiceFlags,
++        interface_index: u32,
++        protocol: DNSServiceProtocol,
++        hostname: *const c_char,
++        callback: AddressReply,
++        context: *mut c_void,
++    ) -> DNSServiceErrorType;
+     fn DNSServiceQueryRecord(
+         sd_ref: *mut DNSServiceRef,
+         flags: DNSServiceFlags,
+@@ -388,6 +413,44 @@ unsafe extern "C" fn on_reply<const INTERNAL: bool>(
+     );
+ }
+
++unsafe extern "C" fn on_address_reply<const INTERNAL: bool>(
++    sd_ref: DNSServiceRef,
++    flags: DNSServiceFlags,
++    interface_index: u32,
++    error_code: DNSServiceErrorType,
++    hostname: *const c_char,
++    address: *const Sockaddr,
++    ttl: u32,
++    context: *mut c_void,
++) {
++    let family = if error_code == ERR_NO_ERROR {
++        // SAFETY: a successful reply supplies a sockaddr of the reported family.
++        unsafe { address.as_ref() }.map(|addr| c_int::from(addr.sa_family))
++    } else {
++        None
++    };
++    let (rrtype, data, len) = unsafe {
++        match family {
++            Some(netc::AF_INET) => {
++                let addr = address.cast::<netc::sockaddr_in>();
++                (TYPE_A, (&raw const (*addr).sin_addr).cast(), 4)
++            }
++            Some(netc::AF_INET6) => {
++                let addr = address.cast::<netc::sockaddr_in6>();
++                (TYPE_AAAA, (&raw const (*addr).sin6_addr).cast(), 16)
++            }
++            _ => (0, ptr::null(), 0),
++        }
++    };
++    // SAFETY: the sockaddr is borrowed only for this callback; context has the same owner as a record reply.
++    unsafe {
++        on_reply::<INTERNAL>(
++            sd_ref, flags, interface_index, error_code, hostname, rrtype, CLASS_IN, len, data, ttl,
++            context,
++        )
++    };
++}
++
+ /// One per event loop: owns the primary `DNSServiceRef` + `FilePoll`; lookups are ShareConnection subordinates.
+ pub(crate) struct SharedConnection {
+     main_ref: DNSServiceRef,
+@@ -512,7 +575,16 @@ impl SharedConnection {
+         suppress: DNSServiceFlags,
+         hostname: &ZStr,
+     ) -> Option<FamilyRefs> {
+-        let flags = FLAGS_SHARE_CONNECTION | FLAGS_TIMEOUT | FLAGS_RETURN_INTERMEDIATES | suppress;
++        let mut flags = FLAGS_SHARE_CONNECTION | FLAGS_TIMEOUT | FLAGS_RETURN_INTERMEDIATES | suppress;
++        let ios = BunEmbed__isIOS();
++        if ios {
++            let host = hostname.as_bytes();
++            let host = host.strip_suffix(b".").unwrap_or(host);
++            if host.len() > 6 && host[host.len() - 6..].eq_ignore_ascii_case(b".local") {
++                // a cold .local name needs a multicast address lookup.
++                flags |= FLAGS_FORCE_MULTICAST;
++            }
++        }
+         // Sent as given: the daemon tries search domains only for a name with no trailing dot.
+         let name = hostname.as_ptr().cast::<c_char>();
+         let (callback, context) = (owner.reply_callback(), owner.context());
+@@ -526,8 +598,21 @@ impl SharedConnection {
+             let mut sub: DNSServiceRef = self.main_ref;
+             // SAFETY: FFI; `name` is NUL-terminated (copied by dns_sd); `context` is only stored.
+             let err = unsafe {
+-                match query_record_allowing_failover() {
+-                    Some((query_record, allow_failover)) => query_record(
++                if ios {
++                    DNSServiceGetAddrInfo(
++                        &raw mut sub,
++                        flags,
++                        0,
++                        family,
++                        name,
++                        match owner {
++                            Inflight::Jsc(_) => on_address_reply::<false>,
++                            Inflight::Internal(_) => on_address_reply::<true>,
++                        },
++                        context,
++                    )
++                } else if let Some((query_record, allow_failover)) = query_record_allowing_failover() {
++                    query_record(
+                         &raw mut sub,
+                         flags,
+                         0,
+@@ -537,8 +622,9 @@ impl SharedConnection {
+                         allow_failover,
+                         callback,
+                         context,
+-                    ),
+-                    None => DNSServiceQueryRecord(
++                    )
++                } else {
++                    DNSServiceQueryRecord(
+                         &raw mut sub,
+                         flags,
+                         0,
+@@ -547,7 +633,7 @@ impl SharedConnection {
+                         CLASS_IN,
+                         callback,
+                         context,
+-                    ),
++                    )
+                 }
+             };
+             if err != ERR_NO_ERROR {

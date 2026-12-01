@@ -15,7 +15,8 @@ for p in "$HERE"/patches/*.patch; do
 done
 
 if [[ ${BUN_ENGINE_ARCH:-arm64} == arm64 ]]; then
-  webkit=$(bun -e 'import { WEBKIT_VERSION } from "./scripts/build/deps/webkit.ts"; console.log(WEBKIT_VERSION)')
+  webkit=$(sed -nE 's/^export const WEBKIT_VERSION = "([0-9a-f]{40})";$/\1/p' scripts/build/deps/webkit.ts)
+  test -n "$webkit"
   if [[ ! -d "$WORK/webkit/.git" ]]; then
     git init "$WORK/webkit"
     git -C "$WORK/webkit" remote add origin https://github.com/oven-sh/WebKit.git
