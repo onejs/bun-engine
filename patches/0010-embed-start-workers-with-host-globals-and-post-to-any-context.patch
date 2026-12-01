@@ -13,7 +13,7 @@ diff --git a/src/jsc/bindings/bindings.cpp b/src/jsc/bindings/bindings.cpp
 +static void (*embedWorkerStarted)(JSGlobalContextRef, uint32_t, void*) WTF_GUARDED_BY_LOCK(embedWorkerStartedLock);
 +static void* embedWorkerStartedUser WTF_GUARDED_BY_LOCK(embedWorkerStartedLock);
 +
-+extern "C" void bun_embed_set_worker_started(void (*started)(JSGlobalContextRef, uint32_t, void*), void* user)
++extern "C" __attribute__((visibility("default"))) void bun_embed_set_worker_started(void (*started)(JSGlobalContextRef, uint32_t, void*), void* user)
 +{
 +    Locker locker { embedWorkerStartedLock };
 +    embedWorkerStarted = started;
@@ -69,7 +69,7 @@ diff --git a/src/jsc/bindings/bindings.cpp b/src/jsc/bindings/bindings.cpp
 +};
 +}
 +
-+extern "C" void bun_embed_post(uint32_t id, void (*task)(JSGlobalContextRef, void*), void* data)
++extern "C" __attribute__((visibility("default"))) void bun_embed_post(uint32_t id, void (*task)(JSGlobalContextRef, void*), void* data)
 +{
 +    WebCore::ScriptExecutionContext::postTaskTo(id, BunLoopKind::Regular, [task = EmbedTask(task, data)](WebCore::ScriptExecutionContext& context) mutable {
 +        task.run(context);
