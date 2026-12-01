@@ -1,0 +1,97 @@
+diff --git a/src/jsc/bindings/bindings.cpp b/src/jsc/bindings/bindings.cpp
+--- a/src/jsc/bindings/bindings.cpp
++++ b/src/jsc/bindings/bindings.cpp
+@@ -8041,3 +8041,73 @@ extern "C" void JSC__ArrayBuffer__asBunArrayBuffer(JSC::ArrayBuffer* self, Bun__
+     out->resizable = self->isResizableOrGrowableShared();
+     out->pinned = false;
+ }
++#include <JavaScriptCore/APICast.h>
++
++// a host's view of its workers: a hook as each starts, and tasks posted to any context by its id
++// from any thread, through WebCore's postTaskTo.
++static Lock embedWorkerStartedLock;
++static void (*embedWorkerStarted)(JSGlobalContextRef, uint32_t, void*) WTF_GUARDED_BY_LOCK(embedWorkerStartedLock);
++static void* embedWorkerStartedUser WTF_GUARDED_BY_LOCK(embedWorkerStartedLock);
++
++extern "C" void bun_embed_set_worker_started(void (*started)(JSGlobalContextRef, uint32_t, void*), void* user)
++{
++    Locker locker { embedWorkerStartedLock };
++    embedWorkerStarted = started;
++    embedWorkerStartedUser = user;
++}
++
++extern "C" void BunEmbed__workerStarted(JSC::JSGlobalObject* globalObject)
++{
++    void (*started)(JSGlobalContextRef, uint32_t, void*);
++    void* user;
++    {
++        Locker locker { embedWorkerStartedLock };
++        started = embedWorkerStarted;
++        user = embedWorkerStartedUser;
++    }
++    if (!started)
++        return;
++    auto* global = static_cast<Zig::GlobalObject*>(globalObject);
++    started(toGlobalRef(global), global->scriptExecutionContext()->identifier(), user);
++}
++
++namespace {
++// runs its task once: on the context's thread, or with no context when it never will
++class EmbedTask {
++public:
++    EmbedTask(void (*run)(JSGlobalContextRef, void*), void* data)
++        : m_run(run)
++        , m_data(data)
++    {
++    }
++    EmbedTask(EmbedTask&& other)
++        : m_run(std::exchange(other.m_run, nullptr))
++        , m_data(other.m_data)
++    {
++    }
++    EmbedTask(const EmbedTask&) = delete;
++    ~EmbedTask()
++    {
++        if (m_run)
++            m_run(nullptr, m_data);
++    }
++    void run(WebCore::ScriptExecutionContext& context)
++    {
++        auto* global = context.jsGlobalObject();
++        if (!global || context.isJSExecutionForbidden())
++            return;
++        std::exchange(m_run, nullptr)(toGlobalRef(global), m_data);
++    }
++
++private:
++    void (*m_run)(JSGlobalContextRef, void*);
++    void* m_data;
++};
++}
++
++extern "C" void bun_embed_post(uint32_t id, void (*task)(JSGlobalContextRef, void*), void* data)
++{
++    WebCore::ScriptExecutionContext::postTaskTo(id, BunLoopKind::Regular, [task = EmbedTask(task, data)](WebCore::ScriptExecutionContext& context) mutable {
++        task.run(context);
++    });
++}
+diff --git a/src/jsc/web_worker.rs b/src/jsc/web_worker.rs
+--- a/src/jsc/web_worker.rs
++++ b/src/jsc/web_worker.rs
+@@ -216,6 +216,7 @@ unsafe extern "C" {
+     );
+     safe fn WebWorker__parentContextWillDestroy(proxy: *mut c_void);
+     safe fn WebWorker__entrySettled(global: &JSGlobalObject);
++    safe fn BunEmbed__workerStarted(global: &JSGlobalObject);
+     /// Loads `node:worker_threads` in this VM (it rebinds process stdio and
+     /// registers parentPort). May leave an exception pending.
+     safe fn Bun__Worker__loadNodeWorkerThreadsModule(global: &JSGlobalObject);
+@@ -1050,6 +1051,8 @@ impl WebWorker {
+ 
+         // 'online' before the entry runs, as in node: it precedes anything the entry posts.
+         WebWorker__workerThreadStarted(self.messaging_proxy);
++        // an embedding host installs its globals before the entry runs
++        BunEmbed__workerStarted(vm.global());
+ 
+         // `preloads` is owned by `self` (heap `WebWorker` outlives the VM).
+         // `preload: Vec<Box<[u8]>>` — clone the boxes (cheap, ≤handful).

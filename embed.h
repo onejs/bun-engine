@@ -1,6 +1,7 @@
 #ifndef BUN_EMBED_H
 #define BUN_EMBED_H
 #include <JavaScriptCore/JavaScript.h>
+#include <stdint.h>
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -23,6 +24,14 @@ double bun_embed_next_timeout(void);
 void bun_embed_collect_idle(void);
 /* synchronously collect the JS heap and reclaim free pages on the JS thread. */
 void bun_embed_collect_full(void);
+/* each Worker's thread calls started once its global exists and before its entry runs, with the
+   API lock held, so the host can install its globals. id names the worker's context for
+   bun_embed_post. any thread; null clears. */
+void bun_embed_set_worker_started(void (*started)(JSGlobalContextRef context, uint32_t id, void* user), void* user);
+/* any thread. runs task exactly once: on the context's thread from its event loop with the API
+   lock held, or with a null context, on any thread, when that context has ended or can no longer
+   run script, so data can be released. */
+void bun_embed_post(uint32_t id, void (*task)(JSGlobalContextRef context, void* data), void* data);
 #ifdef __cplusplus
 }
 #endif
