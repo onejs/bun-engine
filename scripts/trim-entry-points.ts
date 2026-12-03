@@ -5,7 +5,7 @@ import { features } from './strip-features'
 const [work, build, llvm] = process.argv.slice(2)
 if (!work || !build || !llvm) throw new Error('usage: trim-entry-points.ts <work> <build> <llvm-bin>')
 const source = join(work, 'bun-src/scripts/build/trim')
-const trim = join(work, 'embed-trim')
+const trim = join(work, (process.env.BUN_EMBED_TRIM_DIR ?? "embed-trim"))
 const { readMachOGraph } = await import(join(source, 'macho-graph.ts'))
 const entries = await import(join(source, 'entry-points.ts'))
 const { readBuiltinUses } = await import(join(source, 'builtin-uses.ts'))

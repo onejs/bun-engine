@@ -1,7 +1,6 @@
-# features relink-macos-embed.ts --remove leaves out of the runtime. names are bun's removable features
-# (build/darwin-release/codegen/removable-features.json). a removed feature's entry points trap, so this
-# lists only what a React Native app cannot reach: runtime code it never needs, and Bun and Node APIs
-# that Hermes lacks too, which React Native code does not import.
+# Combined removed features: one/ios-system-dns (79) + main's safe Hermes-parity removals (42) = 121 features.
+# Keeps BunFile/FileSink/FsStats (for <input type="file">), Profilers (for SamplingProfiler),
+# NodeBufferModule (for RN Buffer compat), plus web globals (fetch, WebSocket, TextEncoder, URL) and bun:sqlite.
 
 # compiling and tooling, which bun compile removes from every program
 JIT
@@ -89,3 +88,74 @@ BunDeflate
 BrotliEncoder
 ZstdCompressor
 LibdeflateCompressor
+
+# engines and diagnostics absent from a Hermes release app
+WebAssembly
+Inspector
+
+# Node modules are bundled or replaced for React Native
+NodeAssert
+NodeVm
+NodeZlib
+NodeZlibBrotli
+NodeZlibZstd
+NodeV8
+NodeCrypto
+NodeOs
+NodeFs
+NodeUrl
+NodeHttp
+NodePath
+NodeValidators
+NodeUtil
+NodeSmallModules
+NodeFetch
+NodeEvents
+NodeWorker
+HttpParser
+NetAddresses
+ParseArgs
+Histogram
+StringDecoder
+Undici
+
+# Bun-only APIs and host process controls
+Hash
+Hashers
+CryptoHasher
+Uuid
+DeepEquals
+Cookie
+ModuleGraph
+DataFileLoaders
+ProcessReport
+ProcessExecArgv
+ProcessUsage
+ProcessControl
+ProcessExecve
+ProcessKill
+ProcessOpenStdin
+PackageFiles
+
+# Additional CLI / non-iOS / non-Hermes features (keeps Interpreter, OTA, fetch, WS, WebCrypto, SQLite, Worker, Buffer, BunFile, Profilers)
+CrashReport
+BuiltinSourceText
+CliOptions
+Dialogs
+Ansi
+ConsoleConstructor
+ConsoleTable
+EscapeHtml
+ShadowRealm
+Temporal
+LegacyEncodings
+ProcessBinding
+ProcessInformation
+ProcessListenerRemoval
+ProcessListeners
+ProcessOutputStreams
+ProcessStdin
+ProcessStdout
+SelfCheckOperations
+SqliteExtensions
+StringHTML

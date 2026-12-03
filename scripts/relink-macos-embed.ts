@@ -12,6 +12,7 @@ import {
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { features, stage, markRemoved } from "./strip-features";
+import { repackBuiltins } from "./repack-builtins";
 
 const root =
   process.env.BUN_ENGINE_WORK ?? join(homedir(), ".cache/bun-engine");
@@ -98,13 +99,18 @@ const flags = [
   "-framework",
   "CoreFoundation",
 ];
-const icu = ["bun-icu-hook.o", "libicui18n.a", "libicuuc.a", "libicudata.a"].map((name) =>
-  join(root, "icu-macos", name),
-);
+const icu = [
+  "bun-icu-hook.o",
+  "libicu-foundation.a",
+  "libicui18n.a",
+  "libicuuc.a",
+  "libicudata.a",
+].map((name) => join(root, "icu-macos", name));
 const lto = [
   "-flto=thin",
-  "-Wl,--lto-O3",
-  "-Wl,--lto-CGO3",
+  "-Wl,--lto-O2",
+  "-Wl,--lto-CGO2",
+  "-Wl,-mllvm,-inline-threshold=15",
   "-Wl,-mllvm,-whole-program-visibility",
   "-fwhole-program-vtables",
   "-fforce-emit-vtables",
@@ -117,7 +123,10 @@ const dylib = join(out, "libbun.dylib");
 function run(command: string, args: string[]) {
   execFileSync(command, args, { stdio: "inherit" });
 }
-const args = process.argv.slice(2);
+const rawArgs = process.argv.slice(2);
+const reuseTrim = rawArgs.includes("--reuse-trim");
+const doRepackBuiltins = rawArgs.includes("--repack-builtins");
+const args = rawArgs.filter((a) => a !== "--reuse-trim" && a !== "--repack-builtins");
 if (args.length === 0) {
   run(join(llvm, "clang++"), [
     "@" + join(out, "inputs.rsp"),
@@ -130,7 +139,7 @@ if (args.length === 0) {
   ]);
 } else {
   if (args.length !== 2 || args[0] !== "--remove")
-    throw new Error("usage: relink-macos-embed.ts [--remove <features file>]");
+    throw new Error("usage: relink-macos-embed.ts [--reuse-trim] [--remove <features file>]");
   const removed = new Set(
     readFileSync(args[1], "utf8")
       .split("\n")
@@ -144,24 +153,26 @@ if (args.length === 0) {
     join(trim, "features.json"),
     JSON.stringify(features(join(build, "codegen/removable-features.json"))),
   );
-  run("bun", [
-    join(root, "bun-src/scripts/build/trim/link.ts"),
-    join(trim, "trim-work"),
-    join(trim, "features.json"),
-    join(build, "codegen/builtin-uses.json"),
-    "--demangler=" + join(llvm, "llvm-cxxfilt"),
-    "--",
-    join(llvm, "clang++"),
-    "@" + join(out, "inputs.rsp"),
-    ...flags,
-    ...lto,
-    "-Wl,-cache_path_lto," + join(trim, "lto-cache"),
-    ...icu,
-    "-Wl,-map," + join(trim, "libbun.map"),
-    "-o",
-    join(trim, "libbun.dylib"),
-  ]);
-  run("bun", [join(import.meta.dirname, "trim-entry-points.ts"), root, build, llvm]);
+  if (!reuseTrim) {
+    run("bun", [
+      join(root, "bun-src/scripts/build/trim/link.ts"),
+      join(trim, "trim-work"),
+      join(trim, "features.json"),
+      join(build, "codegen/builtin-uses.json"),
+      "--demangler=" + join(llvm, "llvm-cxxfilt"),
+      "--",
+      join(llvm, "clang++"),
+      "@" + join(out, "inputs.rsp"),
+      ...flags,
+      ...lto,
+      "-Wl,-cache_path_lto," + join(trim, "lto-cache"),
+      ...icu,
+      "-Wl,-map," + join(trim, "libbun.map"),
+      "-o",
+      join(trim, "libbun.dylib"),
+    ]);
+    run("bun", [join(import.meta.dirname, "trim-entry-points.ts"), root, build, llvm]);
+  }
   const objects = stage(trim, llvm, removed, join(trim, "strip"), arch);
   const native = (path: string) => {
     if (path.startsWith("--")) return true;
@@ -177,9 +188,31 @@ if (args.length === 0) {
       !magic.equals(Buffer.from([0xde, 0xc0, 0x17, 0x0b]))
     );
   };
+  let nativeInputs = [...objects, ...inputs.filter(native), ...icu];
+  if (doRepackBuiltins) {
+    const repacked = repackBuiltins(
+      build,
+      trim,
+      removed,
+      join(llvm, "clang"),
+      arch,
+      process.env.BUN_ENGINE_DARWIN_ARM64_CPU,
+    );
+    let replaced = 0;
+    nativeInputs = nativeInputs.map((p) => {
+      if (p.endsWith("InternalModuleRegistryConstants.S.o")) {
+        replaced++;
+        return repacked.object;
+      }
+      return p;
+    });
+    if (replaced === 0) {
+      throw new Error("InternalModuleRegistryConstants.S.o not found in nativeInputs");
+    }
+  }
   writeFileSync(
     join(trim, "native.rsp"),
-    [...objects, ...inputs.filter(native), ...icu].join("\n") + "\n",
+    nativeInputs.join("\n") + "\n",
   );
   writeFileSync(
     join(trim, "native-lazy.rsp"),
