@@ -77,7 +77,7 @@ before allocating and keep the lock while using borrowed typed-array storage.
 
 ## Removed features
 
-The runtime leaves out the 79 features listed in `scripts/removed-features.txt`. Web globals such as `fetch`, `WebSocket`, `TextEncoder` and `URL` remain available, along with SQLite. Compiled context restart and the host heap collection API use the same embedding contract.
+The relink starts with the exclusions in `scripts/removed-features.txt` and retains the features used by transitive imports of enabled builtins. This uses Bun's generated module and feature tables with the builtin sources the AOT compiler sees. Web globals such as `fetch`, `WebSocket`, `TextEncoder` and `URL` remain available, along with SQLite. Compiled context restart and the host heap collection API use the same embedding contract.
 
 Bun's `--trim` cuts code out of a linked image, which splits `__TEXT` into several executable segments that App Store validation rejects. `strip-features.ts` uses its analysis instead: The trim analysis recovers the exact entry points and their stub kinds. The native relink redirects references to removed entry points, runs `-dead_strip`, and records which feature guards should take the removed path.
 

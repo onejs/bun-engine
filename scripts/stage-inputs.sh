@@ -7,7 +7,6 @@
 set -euo pipefail
 W=${BUN_ENGINE_WORK:-$HOME/.cache/bun-engine}
 L=${BUN_TOOLCHAIN_LLVM:?set BUN_TOOLCHAIN_LLVM}/bin
-HERE=$(cd "$(dirname "$0")" && pwd)
 S=$W/stage
 rm -rf "$S" && mkdir -p "$S/in" "$S/lazy" "$S/x"
 strip_obj() { "$L/llvm-objcopy" --strip-debug --remove-section=__DATA,__llvm_addrsig "$1" "$2"; }
@@ -31,6 +30,6 @@ done < "$W/embed-trim/native.rsp"
 while read -r f; do case "$f" in --*) ;; *) i=$((i+1)); strip_obj "$f" "$S/lazy/$(printf '%05d' $i)-$(basename "$f")" ;; esac; done < "$W/embed-trim/native-lazy.rsp"
 rm -rf "$S/x"
 (cd "$S/lazy" && ls | sort > ../lazy.txt)
-cp "$W/embed-macos/exports.txt" "$W/embed-trim/features.json" "$HERE/removed-features.txt" "$S/"
+cp "$W/embed-macos/exports.txt" "$W/embed-trim/features.json" "$W/embed-trim/removed-features.txt" "$S/"
 cd "$W" && tar -cf - stage | zstd -T0 -3 -q -o stage.tar.zst -f
 echo "eager $(wc -l < "$S/eager.txt") lazy $(wc -l < "$S/lazy.txt")"

@@ -93,7 +93,7 @@ LibdeflateCompressor
 WebAssembly
 Inspector
 
-# Node modules are bundled or replaced for React Native
+# Optional Node capabilities. The relink retains features reached through builtin imports.
 NodeAssert
 NodeVm
 NodeZlib
@@ -102,7 +102,6 @@ NodeZlibZstd
 NodeV8
 NodeCrypto
 NodeOs
-NodeFs
 NodeUrl
 NodeHttp
 NodePath
