@@ -11,6 +11,7 @@ import {
 } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
+import { keepBuiltinDependencies } from "./builtin-dependencies";
 import { features, stage, markRemoved } from "./strip-features";
 import { repackBuiltins } from "./repack-builtins";
 
@@ -173,6 +174,8 @@ if (args.length === 0) {
     ]);
     run("bun", [join(import.meta.dirname, "trim-entry-points.ts"), root, build, llvm]);
   }
+  keepBuiltinDependencies(join(root, "bun-src"), join(build, "codegen"), removed);
+  writeFileSync(join(trim, "removed-features.txt"), [...removed].join("\n") + "\n");
   const objects = stage(trim, llvm, removed, join(trim, "strip"), arch);
   const native = (path: string) => {
     if (path.startsWith("--")) return true;
