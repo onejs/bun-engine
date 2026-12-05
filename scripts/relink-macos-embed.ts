@@ -29,7 +29,7 @@ const build = realpathSync(
           : "build/darwin-x64-release"),
     ),
   ),
-  out = join(root, "embed-macos");
+  out = join(root, process.env.BUN_EMBED_OUT_DIR ?? "embed-macos");
 mkdirSync(out, { recursive: true });
 const ninja = readFileSync(join(build, "build.ninja"), "utf8").replaceAll(
   "$\n",
@@ -146,7 +146,7 @@ if (args.length === 0) {
       .map((line) => line.split("#")[0].trim())
       .filter(Boolean),
   );
-  const trim = join(root, "embed-trim");
+  const trim = join(root, process.env.BUN_EMBED_TRIM_DIR ?? "embed-trim");
   rmSync(join(trim, "strip"), { recursive: true, force: true });
   mkdirSync(trim, { recursive: true });
   writeFileSync(
