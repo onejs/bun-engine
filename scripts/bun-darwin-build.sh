@@ -15,8 +15,9 @@ case "$ARCH" in
     TARGET=aarch64
     BUILD=darwin-release
     WEBKIT=local
-    # wasm and ffi are removed features anyway; -Os measured launch-neutral on the simulator
-    SIZE=(--build-type=MinSizeRel --web-assembly=off --ffi=off)
+    # -Os measured launch-neutral on the simulator; BUN_ENGINE_HOST=1 builds One's host (README)
+    SIZE=(--build-type=MinSizeRel)
+    if [ -n "${BUN_ENGINE_HOST:-}" ]; then SIZE=(); fi
     ;;
   x86_64) TARGET=x64; BUILD=darwin-x64-release; WEBKIT=prebuilt; SIZE=() ;;
   *) exit 2 ;;
