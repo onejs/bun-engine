@@ -158,3 +158,6 @@ ProcessStdout
 SelfCheckOperations
 SqliteExtensions
 StringHTML
+Diff
+OrderRecorder
+NodeZlibZip

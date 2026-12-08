@@ -1,5 +1,5 @@
 diff --git a/src/jsc/bindings/bindings.cpp b/src/jsc/bindings/bindings.cpp
-index 18ed5e6d8c4f4dc5dfcffc0211916117a52044b4..c99172ac0b357a0ed8905358b98ff87d7b515b47 100644
+index acdbcbf5f0..5f29aeffd4 100644
 --- a/src/jsc/bindings/bindings.cpp
 +++ b/src/jsc/bindings/bindings.cpp
 @@ -8,6 +8,10 @@
@@ -13,7 +13,7 @@ index 18ed5e6d8c4f4dc5dfcffc0211916117a52044b4..c99172ac0b357a0ed8905358b98ff87d
  
  #include "JavaScriptCore/ErrorType.h"
  #include "JavaScriptCore/TopExceptionScope.h"
-@@ -5706,6 +5710,55 @@ extern "C" void BunEmbed__undelayMicrotasks()
+@@ -5499,6 +5503,55 @@ extern "C" void BunEmbed__undelayMicrotasks()
      delete std::exchange(embedMicrotaskDelay, nullptr);
  }
  
@@ -70,20 +70,20 @@ index 18ed5e6d8c4f4dc5dfcffc0211916117a52044b4..c99172ac0b357a0ed8905358b98ff87d
  // upstream drops it. a host whose callback can wait on another thread that
  // uses JSC (react native creating a main-queue module) drops it around that wait
 diff --git a/src/jsc/event_loop.rs b/src/jsc/event_loop.rs
-index 1260d2804a65a3d1d9253a332b5d696df83c0eac..58988981b0d83712d0f21290ceb35e5b80bc67b3 100644
+index b86bc17141..e46e17fe70 100644
 --- a/src/jsc/event_loop.rs
 +++ b/src/jsc/event_loop.rs
-@@ -1052,7 +1052,7 @@ impl EventLoop {
+@@ -978,7 +978,7 @@ impl EventLoop {
          unsafe { &mut *self.yield_tasks.as_ptr() }.push(task);
      }
  
 -    pub(crate) fn has_yield_tasks(&self) -> bool {
 +    pub fn has_yield_tasks(&self) -> bool {
-         // SAFETY: a read of the length.
-         !unsafe { &*self.yield_tasks.as_ptr() }.is_empty()
+         self.yield_tasks.len() > 0 || self.owes_checkpoint.get()
      }
+ 
 diff --git a/src/runtime/bin_entry/embed.rs b/src/runtime/bin_entry/embed.rs
-index 366f290a59d6f4df72d5293764ddc6bf9bb5244a..a3ab3f78e264415dcb5e945c9100c080cc2a99b2 100644
+index dcfba4208a..20d6552f25 100644
 --- a/src/runtime/bin_entry/embed.rs
 +++ b/src/runtime/bin_entry/embed.rs
 @@ -20,6 +20,10 @@ static JS_THREAD: std::sync::OnceLock<std::thread::ThreadId> = std::sync::OnceLo
@@ -117,7 +117,7 @@ index 366f290a59d6f4df72d5293764ddc6bf9bb5244a..a3ab3f78e264415dcb5e945c9100c080
      }
      unsafe { BunEmbed__delayMicrotasks(jsc_vm(vm)) };
  }
-@@ -127,3 +143,37 @@ pub(crate) unsafe extern "C" fn bun_embed_run_entry(exception: *mut *const c_voi
+@@ -124,3 +140,37 @@ pub(crate) unsafe extern "C" fn bun_embed_run_entry(exception: *mut *const c_voi
  pub(crate) unsafe extern "C" fn bun_embed_tick() {
      tick(embedded().0);
  }
@@ -156,22 +156,24 @@ index 366f290a59d6f4df72d5293764ddc6bf9bb5244a..a3ab3f78e264415dcb5e945c9100c080
 +    crate::jsc_hooks::timer_all().next_timeout_ms()
 +}
 diff --git a/src/runtime/timer/WTFTimer.rs b/src/runtime/timer/WTFTimer.rs
-index 9da4381013b150a220262fd9a64d3bc3a8437c28..025d2c9363f89bdc3331fc0fb920497d81ae6b36 100644
+index a21c52131d..c89a603657 100644
 --- a/src/runtime/timer/WTFTimer.rs
 +++ b/src/runtime/timer/WTFTimer.rs
-@@ -108,6 +108,11 @@ impl WTFTimer {
-         let t = unsafe { bun_ptr::ThisPtr::new(this) };
-         let imminent_br = t.imminent;
-         let imminent = imminent_br.get();
-+        let vm = unsafe { t.vm.as_ref() };
-+        let all = crate::jsc_hooks::timer_all_of(vm);
+@@ -97,6 +97,13 @@ impl WTFTimer {
+         let this = ptr::from_ref(self);
+         let self_opaque = this.cast_mut().cast::<()>();
+         let imminent = self.imminent.get();
++        let vm = unsafe { self.vm.as_ref() };
++        let state = unsafe { &*crate::jsc_hooks::runtime_state_ptr_of(self.vm.as_ptr()) };
 +        let wake_owner = || {
-+            if all.thread_id != std::thread::current().id() { vm.wakeup(); }
++            if state.timer.thread_id != std::thread::current().id() {
++                vm.wakeup();
++            }
 +        };
  
          // There's only one of these per VM, and each VM has its own imminent_gc_timer.
          // Only set imminent if it's not already set to avoid overwriting another timer.
-@@ -118,6 +123,7 @@ impl WTFTimer {
+@@ -107,6 +114,7 @@ impl WTFTimer {
                  Ordering::SeqCst,
                  Ordering::SeqCst,
              );
@@ -179,32 +181,30 @@ index 9da4381013b150a220262fd9a64d3bc3a8437c28..025d2c9363f89bdc3331fc0fb920497d
              return;
          }
          // Clear imminent if this timer was the one that set it.
-@@ -143,13 +149,8 @@ impl WTFTimer {
-             interval.nsec -= NS_PER_S;
-         }
- 
--        // SAFETY: `t.vm` owns this timer's heap; `wtf_arm` is safe from any thread.
--        unsafe {
--            let state = crate::jsc_hooks::runtime_state_of(t.vm.as_ptr());
+@@ -135,11 +143,11 @@ impl WTFTimer {
+         // SAFETY: `self.vm` owns this timer's heap; `wtf_arm` is safe from any thread.
+         // `self` is pinned in the box that `WTFTimer__create` allocated.
+         unsafe {
+-            let state = crate::jsc_hooks::runtime_state_ptr_of(self.vm.as_ptr());
 -            (*state)
--                .timer
--                .wtf_arm(ptr::addr_of_mut!((*this).event_loop_timer), &interval);
--        }
-+        all.wtf_arm(unsafe { ptr::addr_of_mut!((*this).event_loop_timer) }, &interval);
++            state
+                 .timer
+                 .wtf_arm(&raw const (*this).event_loop_timer, &interval);
+         }
 +        wake_owner();
      }
  
-     /// # Safety
+     #[bun_uws::uws_callback(export = "WTFTimer__cancel", no_catch)]
 diff --git a/src/runtime/timer/mod.rs b/src/runtime/timer/mod.rs
-index d9c724eeb8c111ab543c12994bf9117979515e59..18a72b999eab2a8f275a292f47940f71938c0f66 100644
+index 7bf2790099..8c720ca912 100644
 --- a/src/runtime/timer/mod.rs
 +++ b/src/runtime/timer/mod.rs
-@@ -842,6 +842,18 @@ impl All {
+@@ -475,6 +475,18 @@ impl All {
          }
      }
  
 +    pub(crate) fn next_timeout_ms(&self) -> f64 {
-+        self.assert_js_thread();
++        debug_assert_eq!(self.thread_id, std::thread::current().id());
 +        let regular = self.timers.peek().map(|timer| unsafe { (*timer).next.get() });
 +        let wtf = self.wtf_timers.lock().peek().map(|timer| unsafe { (*timer).next.get() });
 +        let Some(next) = Self::soonest(regular, wtf) else { return f64::NAN; };

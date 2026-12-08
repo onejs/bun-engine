@@ -1,22 +1,8 @@
-From 0e9bd18c6e25f0fe23d62054075d204620e17ce7 Mon Sep 17 00:00:00 2001
-From: natew <natew@users.noreply.github.com>
-Date: Sat, 14 Nov 2026 21:05:04 +0000
-Subject: [PATCH] embed: drop and grab the JSC locks for a host, and keep
- built-ins a program writes replaceable
-
-bun_embed_drop_locks and bun_embed_grab_locks let a host release the JSC lock around host object callbacks. BUN_AOT_REPLACE_WRITTEN=1 makes compile treat built-in members the program writes, including through helpers, as replaceable, which React Native polyfills need.
----
- src/aot/builtins/resolve.rs                 |  6 ++++++
- src/aot/builtins/resolve/written_members.rs |  2 +-
- src/aot/load/contents.rs                    |  4 ++++
- src/jsc/bindings/bindings.cpp               | 13 +++++++++++++
- 4 files changed, 24 insertions(+), 1 deletion(-)
-
 diff --git a/src/aot/builtins/resolve.rs b/src/aot/builtins/resolve.rs
-index 7607303109..7625465d2e 100644
+index 94ad71eafa..7bb9e233ef 100644
 --- a/src/aot/builtins/resolve.rs
 +++ b/src/aot/builtins/resolve.rs
-@@ -747,3 +747,9 @@ pub fn resolve_within(
+@@ -745,3 +745,9 @@ pub fn resolve_within(
  ) -> ResolvedBuiltins {
      resolver::run(input, Some(ranges), Some(facts))
  }
@@ -27,10 +13,10 @@ index 7607303109..7625465d2e 100644
 +    *ON.get_or_init(|| std::env::var_os("BUN_AOT_REPLACE_WRITTEN").is_some())
 +}
 diff --git a/src/aot/builtins/resolve/written_members.rs b/src/aot/builtins/resolve/written_members.rs
-index af8d247b88..2304538687 100644
+index ea86ea6709..64091fdda4 100644
 --- a/src/aot/builtins/resolve/written_members.rs
 +++ b/src/aot/builtins/resolve/written_members.rs
-@@ -1475,7 +1475,7 @@ impl Resolver<'_, '_> {
+@@ -1843,7 +1843,7 @@ impl Resolver<'_, '_> {
      }
  
      pub(super) fn collect_replaced_members(&mut self) {
@@ -40,7 +26,7 @@ index af8d247b88..2304538687 100644
          }
          let mut found = WritesFound::default();
 diff --git a/src/aot/load/contents.rs b/src/aot/load/contents.rs
-index 853824988e..f4931ed78f 100644
+index 68bf9f0a21..00ff8182e5 100644
 --- a/src/aot/load/contents.rs
 +++ b/src/aot/load/contents.rs
 @@ -235,6 +235,10 @@ impl FoundInFiles {
@@ -55,10 +41,10 @@ index 853824988e..f4931ed78f 100644
              (self.replaced_members).extend_from_slice(builtins.replaced_members());
              (self.opened_holders).extend_from_slice(builtins.opened_holders());
 diff --git a/src/jsc/bindings/bindings.cpp b/src/jsc/bindings/bindings.cpp
-index 88c660c095..18ed5e6d8c 100644
+index 74f064b4fa..acdbcbf5f0 100644
 --- a/src/jsc/bindings/bindings.cpp
 +++ b/src/jsc/bindings/bindings.cpp
-@@ -5706,6 +5706,19 @@ extern "C" void BunEmbed__undelayMicrotasks()
+@@ -5499,6 +5499,19 @@ extern "C" void BunEmbed__undelayMicrotasks()
      delete std::exchange(embedMicrotaskDelay, nullptr);
  }
  
@@ -78,6 +64,3 @@ index 88c660c095..18ed5e6d8c 100644
  extern "C" void JSC__VM__releaseAPILock(JSC::VM* vm)
  {
      // https://github.com/WebKit/WebKit/blob/6cb5017d237ef7cb898582a22f05acca22322845/Source/JavaScriptCore/runtime/JSLock.cpp#L72
--- 
-2.53.0
-

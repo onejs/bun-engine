@@ -1,11 +1,11 @@
 diff --git a/src/jsc/bindings/c-bindings.cpp b/src/jsc/bindings/c-bindings.cpp
-index 51b58d3..90230d0 100644
+index c7e78517ec..60c577ced6 100644
 --- a/src/jsc/bindings/c-bindings.cpp
 +++ b/src/jsc/bindings/c-bindings.cpp
-@@ -1519,6 +1519,24 @@ struct BlobHeader {
+@@ -1299,6 +1299,24 @@ struct BlobHeader {
  #include <mach-o/getsect.h>
  #include <mach-o/ldsyms.h>
-
+ 
 +// the host executable records the iOS platform even when Bun was built as macOS.
 +extern "C" bool BunEmbed__isIOS()
 +{
@@ -25,24 +25,24 @@ index 51b58d3..90230d0 100644
 +}
 +
  extern "C" BlobHeader __attribute__((section("__BUN,__bun"))) BUN_COMPILED = { 0, 0 };
-
+ 
  // An App Store binary may have only one executable segment, so an app built on
 diff --git a/src/runtime/dns_jsc/dns_sd.rs b/src/runtime/dns_jsc/dns_sd.rs
-index aca40f0..096e9bd 100644
+index 0e601a6e18..56c12d72ca 100644
 --- a/src/runtime/dns_jsc/dns_sd.rs
 +++ b/src/runtime/dns_jsc/dns_sd.rs
-@@ -10,6 +10,7 @@ pub(crate) type DNSServiceProtocol = u32;
-
+@@ -16,6 +16,7 @@ pub(crate) type DNSServiceProtocol = u32;
+ 
  pub(crate) const FLAGS_MORE_COMING: DNSServiceFlags = 0x1;
  pub(crate) const FLAGS_ADD: DNSServiceFlags = 0x2;
 +const FLAGS_FORCE_MULTICAST: DNSServiceFlags = 0x400;
  const FLAGS_RETURN_INTERMEDIATES: DNSServiceFlags = 0x1000;
  const FLAGS_SHARE_CONNECTION: DNSServiceFlags = 0x4000;
  const FLAGS_SUPPRESS_UNUSABLE: DNSServiceFlags = 0x8000;
-@@ -39,12 +40,36 @@ type QueryRecordReply = unsafe extern "C" fn(
+@@ -45,12 +46,36 @@ type QueryRecordReply = unsafe extern "C" fn(
      context: *mut c_void,
  );
-
+ 
 +type AddressReply = unsafe extern "C" fn(
 +    sd_ref: DNSServiceRef,
 +    flags: DNSServiceFlags,
@@ -76,11 +76,11 @@ index aca40f0..096e9bd 100644
      fn DNSServiceQueryRecord(
          sd_ref: *mut DNSServiceRef,
          flags: DNSServiceFlags,
-@@ -388,6 +413,44 @@ unsafe extern "C" fn on_reply<const INTERNAL: bool>(
+@@ -377,6 +402,44 @@ unsafe extern "C" fn on_reply(
      );
  }
-
-+unsafe extern "C" fn on_address_reply<const INTERNAL: bool>(
+ 
++unsafe extern "C" fn on_address_reply(
 +    sd_ref: DNSServiceRef,
 +    flags: DNSServiceFlags,
 +    interface_index: u32,
@@ -111,7 +111,7 @@ index aca40f0..096e9bd 100644
 +    };
 +    // SAFETY: the sockaddr is borrowed only for this callback; context has the same owner as a record reply.
 +    unsafe {
-+        on_reply::<INTERNAL>(
++        on_reply(
 +            sd_ref, flags, interface_index, error_code, hostname, rrtype, CLASS_IN, len, data, ttl,
 +            context,
 +        )
@@ -120,16 +120,16 @@ index aca40f0..096e9bd 100644
 +
  /// One per event loop: owns the primary `DNSServiceRef` + `FilePoll`; lookups are ShareConnection subordinates.
  pub(crate) struct SharedConnection {
-     main_ref: DNSServiceRef,
-@@ -512,7 +575,16 @@ impl SharedConnection {
+     /// Before `main_ref`: it holds the subordinate refs, which have to drop first.
+@@ -494,7 +557,16 @@ impl SharedConnection {
+         protocol: DNSServiceProtocol,
          suppress: DNSServiceFlags,
-         hostname: &ZStr,
      ) -> Option<FamilyRefs> {
 -        let flags = FLAGS_SHARE_CONNECTION | FLAGS_TIMEOUT | FLAGS_RETURN_INTERMEDIATES | suppress;
 +        let mut flags = FLAGS_SHARE_CONNECTION | FLAGS_TIMEOUT | FLAGS_RETURN_INTERMEDIATES | suppress;
 +        let ios = BunEmbed__isIOS();
 +        if ios {
-+            let host = hostname.as_bytes();
++            let host = query.hostname.as_bytes();
 +            let host = host.strip_suffix(b".").unwrap_or(host);
 +            if host.len() > 6 && host[host.len() - 6..].eq_ignore_ascii_case(b".local") {
 +                // a cold .local name needs a multicast address lookup.
@@ -137,10 +137,10 @@ index aca40f0..096e9bd 100644
 +            }
 +        }
          // Sent as given: the daemon tries search domains only for a name with no trailing dot.
-         let name = hostname.as_ptr().cast::<c_char>();
-         let (callback, context) = (owner.reply_callback(), owner.context());
-@@ -526,8 +598,21 @@ impl SharedConnection {
-             let mut sub: DNSServiceRef = self.main_ref;
+         let name = query.hostname.as_ptr().cast::<c_char>();
+         let context = query.as_ptr().cast();
+@@ -508,8 +580,18 @@ impl SharedConnection {
+             let mut sub: DNSServiceRef = self.main_ref.0.as_ptr();
              // SAFETY: FFI; `name` is NUL-terminated (copied by dns_sd); `context` is only stored.
              let err = unsafe {
 -                match query_record_allowing_failover() {
@@ -152,10 +152,7 @@ index aca40f0..096e9bd 100644
 +                        0,
 +                        family,
 +                        name,
-+                        match owner {
-+                            Inflight::Jsc(_) => on_address_reply::<false>,
-+                            Inflight::Internal(_) => on_address_reply::<true>,
-+                        },
++                        on_address_reply,
 +                        context,
 +                    )
 +                } else if let Some((query_record, allow_failover)) = query_record_allowing_failover() {
@@ -163,9 +160,9 @@ index aca40f0..096e9bd 100644
                          &raw mut sub,
                          flags,
                          0,
-@@ -537,8 +622,9 @@ impl SharedConnection {
+@@ -519,8 +601,9 @@ impl SharedConnection {
                          allow_failover,
-                         callback,
+                         on_reply,
                          context,
 -                    ),
 -                    None => DNSServiceQueryRecord(
@@ -175,9 +172,9 @@ index aca40f0..096e9bd 100644
                          &raw mut sub,
                          flags,
                          0,
-@@ -547,7 +633,7 @@ impl SharedConnection {
+@@ -529,7 +612,7 @@ impl SharedConnection {
                          CLASS_IN,
-                         callback,
+                         on_reply,
                          context,
 -                    ),
 +                    )

@@ -8,6 +8,7 @@ import {
   readSync,
   closeSync,
   realpathSync,
+  existsSync,
 } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
@@ -32,25 +33,36 @@ const build = realpathSync(
   ),
   out = join(root, "embed-macos");
 mkdirSync(out, { recursive: true });
-const ninja = readFileSync(join(build, "build.ninja"), "utf8").replaceAll(
-  "$\n",
-  "",
-);
-const link = ninja.match(/^(build bun-profile \|.*)\n  ldflags = .*\n  lazy = *(?:-Wl,@(.+))?$/m);
-if (!link) throw new Error("missing runtime link");
-const [, edge, lazyResponseFile] = link;
-const inputs = edge
-  .split(/:\s+link\s+/)[1]
-  .split(/\s+\|\|?\s+/)[0]
-  .trim()
-  .split(/\s+/)
-  .map((path) => resolve(build, path));
-const lazy = lazyResponseFile
-  ? readFileSync(join(build, lazyResponseFile), "utf8")
-      .trim()
-      .split(/\s+/)
-      .map((path) => (path.startsWith("--") ? path : resolve(build, path)))
-  : [];
+const parseRsp = (file: string) =>
+  readFileSync(file, "utf8")
+    .trim()
+    .split(/\s+/)
+    .filter(Boolean)
+    .map((p) => p.replace(/^"(.*)"$/, "$1"))
+    .map((path) => (path.startsWith("--") ? path : resolve(build, path)));
+
+let inputs: string[];
+let lazy: string[];
+if (existsSync(join(build, "bun-profile.rsp"))) {
+  inputs = parseRsp(join(build, "bun-profile.rsp"));
+  const lazyFile = join(build, "bun-profile.lazy.rsp");
+  lazy = existsSync(lazyFile) ? parseRsp(lazyFile) : [];
+} else {
+  const ninja = readFileSync(join(build, "build.ninja"), "utf8").replaceAll(
+    "$\n",
+    "",
+  );
+  const link = ninja.match(/^(build bun-profile \|.*)\n  ldflags = .*\n  lazy = *(?:-Wl,@(.+))?$/m);
+  if (!link) throw new Error("missing runtime link");
+  const [, edge, lazyResponseFile] = link;
+  inputs = edge
+    .split(/:\s+link\s+/)[1]
+    .split(/\s+\|\|?\s+/)[0]
+    .trim()
+    .split(/\s+/)
+    .map((path) => resolve(build, path));
+  lazy = lazyResponseFile ? parseRsp(join(build, lazyResponseFile)) : [];
+}
 writeFileSync(join(out, "inputs.rsp"), inputs.join("\n"));
 writeFileSync(join(out, "lazy.rsp"), lazy.join("\n"));
 const toolchain = process.env.BUN_TOOLCHAIN_LLVM;

@@ -88,9 +88,8 @@ bun "$scratch/compress-data.ts" "$scratch/icudt74l.dat" "$lib/libicudata.a" \
   --icupkg "$icupkg" --skip "$icu/dl/keep-raw.txt" --level 15 \
   --cc "clang ${arch_flags[*]} -mmacosx-version-min=13.0" --obj-format macho
 
-zstd_include=$(pkg-config --variable=includedir libzstd)
 clang++ "${arch_flags[@]}" -mmacosx-version-min=13.0 -std=c++17 -Oz -c "$here/icu-decompress.cpp" \
-  -I"$zstd_include" -o "$lib/bun-icu-hook.o"
+  -o "$lib/bun-icu-hook.o"
 
 mkdir -p "$icu/foundation"
 for c in "$here"/icu-foundation/*.c; do

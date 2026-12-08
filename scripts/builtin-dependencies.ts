@@ -41,8 +41,17 @@ export function keepBuiltinDependencies(
     byFile.get(file) ?? byFile.get(file + ".ts") ?? byFile.get(file + ".js");
   const root = join(bunRoot, "src/js");
   const transpiler = new Bun.Transpiler({ loader: "tsx" });
+  const isStrippedByRepack = (name: string) =>
+    name.startsWith("internal:") ||
+    name.startsWith("internal/") ||
+    name === "ws" ||
+    name === "undici" ||
+    name === "bun:bake" ||
+    (name.startsWith("node:") &&
+      name !== "node:buffer" &&
+      name !== "node:async_hooks");
   const publicModules = modules.filter(({ id, name }) =>
-    id < jsCount && name !== "-" && !name.startsWith("internal:"),
+    id < jsCount && name !== "-" && !isStrippedByRepack(name),
   );
   const reachable = new Set<(typeof modules)[number]>();
   const includeEnabledModules = () => {

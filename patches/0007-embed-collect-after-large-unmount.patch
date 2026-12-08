@@ -1,7 +1,8 @@
 diff --git a/src/runtime/bin_entry/embed.rs b/src/runtime/bin_entry/embed.rs
+index bceb078278..ce2eccd47f 100644
 --- a/src/runtime/bin_entry/embed.rs
 +++ b/src/runtime/bin_entry/embed.rs
-@@ -183,3 +183,15 @@
+@@ -180,3 +180,15 @@ pub(crate) unsafe extern "C" fn bun_embed_next_timeout() -> f64 {
  pub(crate) extern "C" fn bun_embed_collect_idle() {
      bun_alloc::mimalloc::mi_on_thread_idle();
  }

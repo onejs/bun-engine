@@ -1,8 +1,8 @@
 diff --git a/scripts/build/flags.ts b/scripts/build/flags.ts
-index 36af7c760..24ff6c57f 100644
+index 7980c93bdc..14803d4706 100644
 --- a/scripts/build/flags.ts
 +++ b/scripts/build/flags.ts
-@@ -223,19 +223,8 @@ export const globalFlags: Flag[] = [
+@@ -211,19 +211,8 @@ export const globalFlags: Flag[] = [
      desc: "FreeBSD: expose BSD typedefs (u_long etc.) in <sys/types.h>",
    },
    {
@@ -24,7 +24,7 @@ index 36af7c760..24ff6c57f 100644
      flag: c => [
        "-nostdinc",
        "-isystem",
-@@ -247,10 +236,9 @@ export const globalFlags: Flag[] = [
+@@ -235,10 +224,9 @@ export const globalFlags: Flag[] = [
        "-iframework",
        join(c.osxSysroot!, "System", "Library", "Frameworks"),
      ],

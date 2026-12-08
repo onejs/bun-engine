@@ -1,7 +1,11 @@
 diff --git a/src/jsc/bindings/bindings.cpp b/src/jsc/bindings/bindings.cpp
+index 5f29aeffd4..82a920a664 100644
 --- a/src/jsc/bindings/bindings.cpp
 +++ b/src/jsc/bindings/bindings.cpp
-@@ -5765,6 +5765,16 @@
+@@ -5552,6 +5552,16 @@ extern "C" void BunEmbed__rearmWakeup()
+ }
+ #endif
+ 
 +extern "C" __attribute__((visibility("default"))) void bun_embed_lock(JSC::JSGlobalObject* globalObject)
 +{
 +    globalObject->vm().apiLock().lock();
@@ -15,6 +19,3 @@ diff --git a/src/jsc/bindings/bindings.cpp b/src/jsc/bindings/bindings.cpp
  // this fork runs a class's property callbacks with the API lock held, where
  // upstream drops it. a host whose callback can wait on another thread that
  // uses JSC (react native creating a main-queue module) drops it around that wait
- extern "C" __attribute__((visibility("default"))) void* bun_embed_drop_locks(JSC::JSGlobalObject* globalObject)
- {
-     return new JSC::JSLock::DropAllLocks(globalObject->vm());

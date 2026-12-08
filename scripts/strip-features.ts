@@ -201,6 +201,7 @@ export function stage(
   writeFileSync(join(output, "trap.s"), arch === "arm64" ? armStubs : x64Stubs);
   execFileSync(join(llvm, "clang"), [
     "--target=" + arch + "-apple-macosx",
+    "-mmacosx-version-min=13.0",
     "-c",
     join(output, "trap.s"),
     "-o",

@@ -1,7 +1,8 @@
 diff --git a/src/jsc/bindings/bindings.cpp b/src/jsc/bindings/bindings.cpp
+index 82a920a664..2aa6075759 100644
 --- a/src/jsc/bindings/bindings.cpp
 +++ b/src/jsc/bindings/bindings.cpp
-@@ -8041,3 +8041,73 @@ extern "C" void JSC__ArrayBuffer__asBunArrayBuffer(JSC::ArrayBuffer* self, Bun__
+@@ -7688,3 +7688,73 @@ extern "C" void JSC__ArrayBuffer__asBunArrayBuffer(JSC::ArrayBuffer* self, Bun__
      out->resizable = self->isResizableOrGrowableShared();
      out->pinned = false;
  }
@@ -71,14 +72,15 @@ diff --git a/src/jsc/bindings/bindings.cpp b/src/jsc/bindings/bindings.cpp
 +
 +extern "C" __attribute__((visibility("default"))) void bun_embed_post(uint32_t id, void (*task)(JSGlobalContextRef, void*), void* data)
 +{
-+    WebCore::ScriptExecutionContext::postTaskTo(id, BunLoopKind::Regular, [task = EmbedTask(task, data)](WebCore::ScriptExecutionContext& context) mutable {
++    WebCore::ScriptExecutionContext::postTaskTo(id, [task = EmbedTask(task, data)](WebCore::ScriptExecutionContext& context) mutable {
 +        task.run(context);
 +    });
 +}
 diff --git a/src/jsc/web_worker.rs b/src/jsc/web_worker.rs
+index 0b347bf22e..0a95d458d1 100644
 --- a/src/jsc/web_worker.rs
 +++ b/src/jsc/web_worker.rs
-@@ -216,6 +216,7 @@ unsafe extern "C" {
+@@ -254,6 +254,7 @@ unsafe extern "C" {
      );
      safe fn WebWorker__parentContextWillDestroy(proxy: *mut c_void);
      safe fn WebWorker__entrySettled(global: &JSGlobalObject);
@@ -86,7 +88,7 @@ diff --git a/src/jsc/web_worker.rs b/src/jsc/web_worker.rs
      /// Loads `node:worker_threads` in this VM (it rebinds process stdio and
      /// registers parentPort). May leave an exception pending.
      safe fn Bun__Worker__loadNodeWorkerThreadsModule(global: &JSGlobalObject);
-@@ -1050,6 +1051,8 @@ impl WebWorker {
+@@ -1043,6 +1044,8 @@ impl WebWorker {
  
          // 'online' before the entry runs, as in node: it precedes anything the entry posts.
          WebWorker__workerThreadStarted(self.messaging_proxy);
