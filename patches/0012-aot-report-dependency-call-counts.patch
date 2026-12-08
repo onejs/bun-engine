@@ -1,0 +1,12 @@
+diff --git a/src/aot/report/causes.rs b/src/aot/report/causes.rs
+index 000a8d3721..93cb97a804 100644
+--- a/src/aot/report/causes.rs
++++ b/src/aot/report/causes.rs
+@@ -2081,6 +2081,7 @@ fn numbers_entry(totals: &ProgramTotals, causes: &[Vec<Cause>]) -> ReportEntry {
+     let (key, in_packages) = ("dependencyAccesses", without_fix.dependencies);
+     write_access_counts(&mut json, key, &totals.dependencies, in_packages);
+     write_level_counts(&mut json, "calls", &totals.program.calls);
++    write_level_counts(&mut json, "dependencyCalls", &totals.dependencies.calls);
+     json.number("causes", causes.iter().flatten().count() as u64);
+     ReportEntry::line(ExplainSet::JSON, json.finish())
+ }
