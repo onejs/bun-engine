@@ -15,10 +15,12 @@ case "$ARCH" in
     TARGET=aarch64
     BUILD=darwin-release
     WEBKIT=local
+    # wasm and ffi are removed features anyway; -Os measured launch-neutral on the simulator
+    SIZE=(--build-type=MinSizeRel --web-assembly=off --ffi=off)
     ;;
-  x86_64) TARGET=x64; BUILD=darwin-x64-release; WEBKIT=prebuilt ;;
+  x86_64) TARGET=x64; BUILD=darwin-x64-release; WEBKIT=prebuilt; SIZE=() ;;
   *) exit 2 ;;
 esac
 cd "$WORK/bun-src"
-bun scripts/build.ts --profile=release --os=darwin --arch="$TARGET" --build-dir="build/$BUILD" \
-  --webkit="$WEBKIT" --osx-deployment-target=13.0 -j"${BUN_ENGINE_JOBS:-4}"
+bun scripts/build.ts --profile=release --os=darwin --arch="$TARGET" --build-dir="${BUN_ENGINE_BUILD_DIR:-build/$BUILD}" \
+  --webkit="$WEBKIT" ${SIZE[@]+"${SIZE[@]}"} --osx-deployment-target=13.0 -j"${BUN_ENGINE_JOBS:-4}"

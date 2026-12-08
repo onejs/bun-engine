@@ -138,8 +138,7 @@ function run(command: string, args: string[]) {
 }
 const rawArgs = process.argv.slice(2);
 const reuseTrim = rawArgs.includes("--reuse-trim");
-const doRepackBuiltins = rawArgs.includes("--repack-builtins");
-const args = rawArgs.filter((a) => a !== "--reuse-trim" && a !== "--repack-builtins");
+const args = rawArgs.filter((a) => a !== "--reuse-trim");
 if (args.length === 0) {
   run(join(llvm, "clang++"), [
     "@" + join(out, "inputs.rsp"),
@@ -204,26 +203,24 @@ if (args.length === 0) {
     );
   };
   let nativeInputs = [...objects, ...inputs.filter(native), ...icu];
-  if (doRepackBuiltins) {
-    const repacked = repackBuiltins(
-      build,
-      trim,
-      removed,
-      join(llvm, "clang"),
-      arch,
-      process.env.BUN_ENGINE_DARWIN_ARM64_CPU,
-    );
-    let replaced = 0;
-    nativeInputs = nativeInputs.map((p) => {
-      if (p.endsWith("InternalModuleRegistryConstants.S.o")) {
-        replaced++;
-        return repacked.object;
-      }
-      return p;
-    });
-    if (replaced === 0) {
-      throw new Error("InternalModuleRegistryConstants.S.o not found in nativeInputs");
+  const repacked = repackBuiltins(
+    build,
+    trim,
+    removed,
+    join(llvm, "clang"),
+    arch,
+    process.env.BUN_ENGINE_DARWIN_ARM64_CPU,
+  );
+  let replaced = 0;
+  nativeInputs = nativeInputs.map((p) => {
+    if (p.endsWith("InternalModuleRegistryConstants.S.o")) {
+      replaced++;
+      return repacked.object;
     }
+    return p;
+  });
+  if (replaced === 0) {
+    throw new Error("InternalModuleRegistryConstants.S.o not found in nativeInputs");
   }
   writeFileSync(
     join(trim, "native.rsp"),
