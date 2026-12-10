@@ -1,15 +1,5 @@
-From 00f2576167d05c05d0d0a87a56b927c37b38195a Mon Sep 17 00:00:00 2001
-From: natew <natew@users.noreply.github.com>
-Date: Wed, 9 Dec 2026 16:04:50 -1000
-Subject: [PATCH 1/2] fix(aot): fail a darwin image clone the kernel refuses
- instead of trapping
-
----
- .../JavaScriptCore/aot/image/AOTImageLoading.cpp   | 14 ++++++++++----
- 1 file changed, 10 insertions(+), 4 deletions(-)
-
 diff --git a/Source/JavaScriptCore/aot/image/AOTImageLoading.cpp b/Source/JavaScriptCore/aot/image/AOTImageLoading.cpp
-index fe07959..b11201f 100644
+index fe07959..48aa197 100644
 --- a/Source/JavaScriptCore/aot/image/AOTImageLoading.cpp
 +++ b/Source/JavaScriptCore/aot/image/AOTImageLoading.cpp
 @@ -564,8 +564,10 @@ static const void* mapCodeOfImage(std::span<const uint8_t> bytes, std::optional<
@@ -25,59 +15,24 @@ index fe07959..b11201f 100644
      if (reinterpret_cast<uintptr_t>(pages.data()) % pageSize())
          return false;
      mach_vm_address_t address = reinterpret_cast<mach_vm_address_t>(target);
-@@ -575,8 +577,12 @@ bool mapPrivateCloneOfImagePages(const Image& image, std::span<const uint8_t> pa
+@@ -575,8 +577,18 @@ bool mapPrivateCloneOfImagePages(const Image& image, std::span<const uint8_t> pa
          reinterpret_cast<mach_vm_address_t>(pages.data()), true, &currentProtection, &maxProtection, VM_INHERIT_COPY);
      if (result != KERN_SUCCESS)
          return false;
 -    RELEASE_ASSERT(mach_vm_protect(mach_task_self(), address, pages.size(), true, VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY) == KERN_SUCCESS);
 -    RELEASE_ASSERT(mach_vm_protect(mach_task_self(), address, pages.size(), false, VM_PROT_READ) == KERN_SUCCESS);
 +    // a protect the kernel refuses is a device refusal, not an engine bug: fail the clone
-+    // so the caller reserves the pages another way instead of trapping at startup.
-+    if (mach_vm_protect(mach_task_self(), address, pages.size(), true, VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY) != KERN_SUCCESS)
-+        return false;
-+    if (mach_vm_protect(mach_task_self(), address, pages.size(), false, VM_PROT_READ) != KERN_SUCCESS)
-+        return false;
-     return true;
- }
- #endif
--- 
-2.56.1
-
-
-From 391e8889021f6cd1e4e28415b77ec92f253c4b49 Mon Sep 17 00:00:00 2001
-From: natew <natew@users.noreply.github.com>
-Date: Wed, 9 Dec 2026 16:47:20 -1000
-Subject: [PATCH 2/2] restore writable target on protect failure
-
----
- Source/JavaScriptCore/aot/image/AOTImageLoading.cpp | 12 +++++++++---
- 1 file changed, 9 insertions(+), 3 deletions(-)
-
-diff --git a/Source/JavaScriptCore/aot/image/AOTImageLoading.cpp b/Source/JavaScriptCore/aot/image/AOTImageLoading.cpp
-index b11201f..48aa197 100644
---- a/Source/JavaScriptCore/aot/image/AOTImageLoading.cpp
-+++ b/Source/JavaScriptCore/aot/image/AOTImageLoading.cpp
-@@ -578,11 +578,17 @@ bool mapPrivateCloneOfImagePages(const Image& image, std::span<const uint8_t> pa
-     if (result != KERN_SUCCESS)
-         return false;
-     // a protect the kernel refuses is a device refusal, not an engine bug: fail the clone
--    // so the caller reserves the pages another way instead of trapping at startup.
--    if (mach_vm_protect(mach_task_self(), address, pages.size(), true, VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY) != KERN_SUCCESS)
 +    // so the caller fills the target itself instead of trapping at startup. the remap above
 +    // already replaced the target, so put a writable anonymous mapping back before failing.
 +    auto failClone = [&] {
 +        mach_vm_address_t writable = address;
 +        mach_vm_allocate(mach_task_self(), &writable, pages.size(), VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE);
-         return false;
++        return false;
 +    };
 +    if (mach_vm_protect(mach_task_self(), address, pages.size(), true, VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY) != KERN_SUCCESS)
 +        return failClone();
-     if (mach_vm_protect(mach_task_self(), address, pages.size(), false, VM_PROT_READ) != KERN_SUCCESS)
--        return false;
++    if (mach_vm_protect(mach_task_self(), address, pages.size(), false, VM_PROT_READ) != KERN_SUCCESS)
 +        return failClone();
      return true;
  }
  #endif
--- 
-2.56.1
-
