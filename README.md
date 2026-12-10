@@ -36,7 +36,7 @@ The iOS runtime uses Bun’s macOS configuration so the compiler and the embedde
 Every script reads `BUN_ENGINE_WORK` (default `~/.cache/bun-engine`). Build the arm64 runtime and compiler on a Mac with Xcode, Bun, Cargo, Ninja, CMake and the zstd CLI and development headers. Set `BUN_TOOLCHAIN_LLVM` to the LLVM release Bun pins (23.1.1 at this commit), which includes `ld64.lld`.
 
 1. `scripts/build-icu.sh` builds static ICU 74.2 with unversioned names and the pinned WebKit per-item compressor. Copy `icu/out/lib/libicu{i18n,uc,data}.a` and `bun-icu-hook.o` to `$BUN_ENGINE_WORK/icu-macos/`.
-2. `scripts/setup.sh` checks out the pinned Bun and WebKit source and applies the embed and CPU baseline patches.
+2. `scripts/setup.sh` checks out the pinned Bun and WebKit source and applies the embed patches and our WebKit patches (Darwin method-table copy, CPU baseline).
 3. `scripts/bun-darwin-build.sh` builds Bun and JavaScriptCore. Its `build/darwin-release/bun` is the compiler. The arm64 build optimizes for size.
 4. `scripts/relink-macos-embed.ts --remove scripts/removed-features.txt` links `embed-macos/libbun.dylib` with the features that React Native cannot reach removed. Set `MACOS_SDK` to the path from `xcrun --sdk macosx --show-sdk-path`; LLVM 23.1.1 `ld64.lld` rejects the `arm64e.x1` TBDs in the macOS 27 SDK, so use a macOS 26 SDK there. Omit `--remove` to link every feature. `scripts/rebuild-runtime.sh` rebuilds the embed bindings and relinks after a patch change.
 5. `scripts/stage-inputs.sh` stages the native objects from that link in `$BUN_ENGINE_WORK/stage/` and writes `stage.tar.zst` for packaging on another Mac.

@@ -28,6 +28,7 @@ if [[ ${BUN_ENGINE_ARCH:-arm64} == arm64 ]]; then
     git fetch --depth=1 --filter=blob:none origin "$webkit"
     git checkout --detach FETCH_HEAD
   fi
-  p="$HERE/scripts/webkit-arm64-baseline.patch"
-  git apply --check -R "$p" 2>/dev/null || git apply "$p"
+  for p in "$HERE"/webkit-patches/*.patch; do
+    git apply --check -R "$p" 2>/dev/null || git apply "$p"
+  done
 fi
