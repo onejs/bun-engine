@@ -10,9 +10,12 @@ bun_commit=$(cat "$HERE/BUN_COMMIT")
 if [[ $(git rev-parse HEAD) != "$bun_commit" ]]; then
   git checkout -q "$bun_commit"
 fi
-for p in "$HERE"/patches/*.patch; do
-  git apply --check -R "$p" 2>/dev/null || git apply "$p"
-done
+# later patches change lines earlier ones touch, so a reverse check of one patch cannot tell an applied series
+series=$(cat "$HERE"/patches/*.patch | shasum -a 256 | cut -d' ' -f1)
+if [[ $(cat .git/bun-engine-patches 2>/dev/null) != "$series" ]]; then
+  for p in "$HERE"/patches/*.patch; do git apply "$p"; done
+  echo "$series" > .git/bun-engine-patches
+fi
 
 if [[ ${BUN_ENGINE_ARCH:-arm64} == arm64 ]]; then
   webkit=$(sed -nE 's/^export const WEBKIT_VERSION = "([0-9a-f]{40})";$/\1/p' scripts/build/deps/webkit.ts)
