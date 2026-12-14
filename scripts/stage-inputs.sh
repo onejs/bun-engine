@@ -1,35 +1,52 @@
 #!/bin/bash
-# stage-inputs.sh (run on linux after relink-macos-embed.ts --remove)
-# stages the native relink's inputs for make-static.sh in $BUN_ENGINE_WORK/stage.tar.zst: eager
-# objects, and every native archive member for lazy.a. debug info and llvm's address-significance
-# tables go, since apple's ld -r keeps __llvm_addrsig as plain data. bitcode members were compiled
-# by the lto link
+# the relinks share the lto compilation and native archives. only eager objects
+# (including the repacked builtins) and the removal list vary by platform.
 set -euo pipefail
+HERE=$(cd "$(dirname "$0")" && pwd)
 W=${BUN_ENGINE_WORK:-$HOME/.cache/bun-engine}
 L=${BUN_TOOLCHAIN_LLVM:?set BUN_TOOLCHAIN_LLVM}/bin
 S=$W/stage
-rm -rf "$S" && mkdir -p "$S/in" "$S/lazy" "$S/x"
+T=$W/embed-trim
+rm -rf "$S" && mkdir -p "$S/lazy" "$S/x"
+# ld -r would keep llvm's address-significance tables as plain data
 strip_obj() { "$L/llvm-objcopy" --strip-debug --remove-section=__DATA,__llvm_addrsig "$1" "$2"; }
-native() { [ "$(head -c 4 "$1" | od -An -tx1 | tr -d ' ')" = cffaedfe ]; }
+stage() {
+  local target=$S/$1 removed=$2 i=0 f
+  shift 2
+  bun "$HERE/relink-macos-embed.ts" "$@" --remove "$removed"
+  mkdir -p "$target"
+  cp "$T/removed-features.txt" "$target/"
+  while read -r f; do
+    case "$f" in
+      *.o) i=$((i+1)); strip_obj "$f" "$target/$(printf '%05d' "$i")-${f##*/}" ;;
+    esac
+  done < "$T/native.rsp"
+}
+if [[ ${BUN_ENGINE_ARCH:-arm64} == arm64 ]]; then
+  stage ios "$HERE/removed-features.txt" "$@"
+  set -- --reuse-trim
+fi
+grep -Fvx -f "$HERE/macos-keep.txt" "$HERE/removed-features.txt" > "$S/x/macos.txt"
+stage macos "$S/x/macos.txt" "$@"
+
 i=0
-: > "$S/eager.txt"
-member() {
-  rm -rf "$S/x"/* && (cd "$S/x" && "$L/llvm-ar" x "$1")
-  for m in "$S/x"/*; do
-    i=$((i+1)); native "$m" && [ "$(basename "$m")" != lib.rmeta ] && strip_obj "$m" "$S/lazy/$(printf '%05d' $i)-$(basename "$m")"
-  done
-  return 0
+lazy() {
+  i=$((i+1))
+  strip_obj "$1" "$S/lazy/$(printf '%05d' "$i")-${1##*/}"
 }
 while read -r f; do
   case "$f" in
-    --*) ;;
-    *.o) i=$((i+1)); n="in/$(printf '%05d' $i)-$(basename "$f")"; strip_obj "$f" "$S/$n"; echo "$n" >> "$S/eager.txt" ;;
-    *) member "$f" ;;
+    --*|*.o) continue ;;
   esac
-done < "$W/embed-trim/native.rsp"
-while read -r f; do case "$f" in --*) ;; *) i=$((i+1)); strip_obj "$f" "$S/lazy/$(printf '%05d' $i)-$(basename "$f")" ;; esac; done < "$W/embed-trim/native-lazy.rsp"
+  rm -rf "$S/x"/* && (cd "$S/x" && "$L/llvm-ar" x "$f")
+  for m in "$S/x"/*; do
+    [[ ${m##*/} == lib.rmeta ]] && continue
+    if [[ $(head -c 4 "$m") == $'\xcf\xfa\xed\xfe' ]]; then lazy "$m"; fi
+  done
+done < "$T/native.rsp"
+while read -r f; do
+  [[ $f == --* ]] || lazy "$f"
+done < "$T/native-lazy.rsp"
 rm -rf "$S/x"
-(cd "$S/lazy" && ls | sort > ../lazy.txt)
-cp "$W/embed-macos/exports.txt" "$W/embed-trim/features.json" "$W/embed-trim/removed-features.txt" "$S/"
+cp "$W/embed-macos/exports.txt" "$T/features.json" "$S/"
 cd "$W" && tar -cf - stage | zstd -T0 -3 -q -o stage.tar.zst -f
-echo "eager $(wc -l < "$S/eager.txt") lazy $(wc -l < "$S/lazy.txt")"
