@@ -46,8 +46,9 @@ jobs:
       - name: Install LLVM, NASM and Rust
         run: |
           $llvm = '23.1.1'
-          Invoke-WebRequest "https://github.com/llvm/llvm-project/releases/download/llvmorg-$llvm/LLVM-$llvm-win64.exe" -OutFile "$env:RUNNER_TEMP\llvm.exe"
-          Start-Process "$env:RUNNER_TEMP\llvm.exe" -ArgumentList '/S', '/D=C:\LLVM' -Wait
+          Invoke-WebRequest "https://github.com/llvm/llvm-project/releases/download/llvmorg-$llvm/LLVM-$llvm-win64.msi" -OutFile "$env:RUNNER_TEMP\llvm.msi"
+          Start-Process msiexec.exe -ArgumentList '/i', "$env:RUNNER_TEMP\llvm.msi", '/qn', 'INSTALLDIR=C:\LLVM' -Wait
+          if (-not (Test-Path C:\LLVM\bin\clang-cl.exe)) { throw 'LLVM did not install to C:\LLVM' }
           choco install -y --no-progress nasm
           rustup set profile minimal
           # bun's build reads perl from Git (git\usr\bin); strawberry perl writes CRLF and shadows MSVC tools
