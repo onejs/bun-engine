@@ -91,3 +91,23 @@ jobs:
         with:
           name: bun-windows-x64
           path: bun-windows-x64.tgz
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: bun-windows-x64-symbols
+          path: ${{ github.workspace }}/../bun-src/build/release/bun.pdb
+
+      # the One starter bundle crashes this host; run it under cdb with the matching symbols
+      - name: Bundle One's starter under the debugger
+        if: github.event_name == 'workflow_dispatch'
+        working-directory: ..
+        run: |
+          git clone --depth 1 --branch windows-ci https://github.com/onejs/one.git one
+          Set-Location one/source
+          bun install --ignore-scripts --filter '@one-v3/framework' --filter '@one/native-engine'
+          $cdb = Get-ChildItem 'C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\cdb.exe' -ErrorAction SilentlyContinue | Select-Object -First 1
+          $bun = Resolve-Path ../../bun-src/build/release/bun.exe
+          Get-ChildItem (Split-Path $bun) -Filter *.pdb | Format-Table Name, Length
+          if (-not $cdb) { Write-Host 'no cdb on this runner'; & $bun packages/peach-engine/core-abi/windows/bundle.ts --project examples/one-v3-starter --routes routes --out "$env:RUNNER_TEMP/starter"; exit 0 }
+          & $cdb.FullName -lines -y "$(Split-Path $bun)" -c "sxd *; sxe av; g; .lastevent; .ecxr; kn 60; ~* kn 25; q" $bun packages/peach-engine/core-abi/windows/bundle.ts --project examples/one-v3-starter --routes routes --out "$env:RUNNER_TEMP/starter" 2>&1 | Select-Object -Last 400
+          exit 0
