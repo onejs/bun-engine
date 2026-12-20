@@ -55,6 +55,7 @@ jobs:
           rustup set profile minimal
           # bun's build reads perl from Git (git\usr\bin); strawberry perl writes CRLF and shadows MSVC tools
           $path = ($env:Path -split ';' | Where-Object { $_ -and $_ -notmatch 'Strawberry' }) -join ';'
+          "BUN_TOOLCHAIN_LLVM=C:\LLVM" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
           "PATH=C:\LLVM\bin;C:\Program Files\NASM;C:\Program Files\Git\usr\bin;$path" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
 
       - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
