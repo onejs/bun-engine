@@ -2,7 +2,7 @@ name: One host Bun for Windows
 
 on:
   push:
-    branches: [one-host-windows]
+    branches: [main]
     paths: [BUN_COMMIT, host-patches/**, .github/workflows/host-windows.yml]
   workflow_dispatch:
 
