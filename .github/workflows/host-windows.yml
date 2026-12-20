@@ -10,6 +10,10 @@ on:
         description: Apply One's host patch (off builds plain Bun at BUN_COMMIT for comparison)
         type: boolean
         default: true
+      bun_commit:
+        description: Build this Bun commit instead of BUN_COMMIT (for comparison)
+        type: string
+        default: ''
 
 permissions:
   contents: read
@@ -41,7 +45,7 @@ jobs:
 
       - name: Clone Bun and apply One's host patch
         run: |
-          $commit = (Get-Content BUN_COMMIT).Trim()
+          $commit = if ('${{ inputs.bun_commit }}') { '${{ inputs.bun_commit }}' } else { (Get-Content BUN_COMMIT).Trim() }
           git init -q ..\bun-src
           git -C ..\bun-src remote add origin https://github.com/oven-sh/bun.git
           git -C ..\bun-src -c core.longpaths=true fetch -q --depth 1 origin $commit
