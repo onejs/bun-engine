@@ -25,6 +25,10 @@ Compiled code normally treats built-in objects as read-only. React Native apps r
 
 One compiles device programs with `--aot-huge-heap`, whose references reach any address. The runtime reserves its 32 GB heap cage only for a program compiled without it (One's simulator builds), so a device app needs no extended virtual addressing for its heap.
 
+## One's host Bun
+
+One's CLI and bundler run on a host Bun built from `BUN_COMMIT` plus `host-patches/one-host.patch`, which adds the resolver options One's bundler passes to `Bun.resolveSync`, along with CSS, lint and compile changes. It is built with Bun's own build (`bun scripts/build.ts --profile=release`) and Bun's prebuilt WebKit. `.github/workflows/host-windows.yml` builds `bun.exe` for Windows x64 on GitHub's runner.
+
 ## Building
 
 The runtime is Bun's macOS configuration, cross-built on Linux, then prelinked on a Mac into one object that exports the embed calls and the JavaScriptCore C API, retagged for iOS. Keeping the macOS configuration keeps the runtime facts equal to the macOS compiler's, so the Mac's `bun compile` produces images the iOS runtime loads.

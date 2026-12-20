@@ -1,0 +1,3799 @@
+diff --git a/scripts/build/config.ts b/scripts/build/config.ts
+index 795209d00f..38595ec460 100644
+--- a/scripts/build/config.ts
++++ b/scripts/build/config.ts
+@@ -1433,7 +1433,13 @@ export function resolveConfig(partial: PartialConfig, toolchain: Toolchain): Con
+   // dsymutil — all of which ship in the same LLVM install we already require.
+   // The deployment target defaults to the CI floor (the SDK itself can be
+   // newer; only `-mmacosx-version-min` decides what the binary runs on).
+-  let ld64StripSwap: { ld: string; strip: string } | undefined;
++  const darwinLld = darwinCross || (darwin && arm64 && buildType === "Release" && !asan && !valgrind);
++  const ld = darwinLld ? toolchain.ld64Lld : toolchain.ld;
++  if (ld === undefined) {
++    throw new BuildError("This macOS build requires ld64.lld (lld's Mach-O port)", {
++      hint: "Install lld from the same LLVM release as clang.",
++    });
++  }
+   if (darwinCross) {
+     if (webkit === "local") {
+       throw new BuildError("Cross-compiling for macOS requires the prebuilt WebKit", {
+@@ -1443,11 +1449,6 @@ export function resolveConfig(partial: PartialConfig, toolchain: Toolchain): Con
+     crossTarget = `${arm64 ? "arm64" : "x86_64"}-apple-macosx`;
+     osxDeploymentTarget = partial.osxDeploymentTarget ?? MIN_OSX_DEPLOYMENT_TARGET;
+     osxSysroot = resolveMacosSdkPath(partial.macosSdk, cacheDir, cwd);
+-    if (toolchain.ld64Lld === undefined) {
+-      throw new BuildError("Cross-compiling for macOS requires ld64.lld (lld's Mach-O port)", {
+-        hint: "Install lld for the same LLVM version as clang: apt install lld-23 (or equivalent).",
+-      });
+-    }
+     if (toolchain.llvmStrip === undefined) {
+       throw new BuildError("Cross-compiling for macOS requires llvm-strip (GNU strip can't read Mach-O)", {
+         hint: "Install llvm for the same version as clang: apt install llvm-23 (or equivalent).",
+@@ -1463,10 +1464,6 @@ export function resolveConfig(partial: PartialConfig, toolchain: Toolchain): Con
+         hint: "Install llvm for the same version as clang: apt install llvm-23 (or equivalent).",
+       });
+     }
+-    ld64StripSwap = {
+-      ld: toolchain.ld64Lld,
+-      strip: toolchain.llvmStrip,
+-    };
+   }
+ 
+   return {
+@@ -1501,7 +1498,7 @@ export function resolveConfig(partial: PartialConfig, toolchain: Toolchain): Con
+       release &&
+       !asan &&
+       !valgrind &&
+-      linksWithLld({ darwin, crossTarget }) &&
++      linksWithLld({ darwin, ld }) &&
+       host.os !== "windows",
+     relr: partial.relr ?? false,
+     pgoGenerate,
+@@ -1554,13 +1551,13 @@ export function resolveConfig(partial: PartialConfig, toolchain: Toolchain): Con
+     clangVersion: toolchain.clangVersion,
+     clangResourceDir: toolchain.clangResourceDir,
+     ar: toolchain.ar,
+-    ld: ld64StripSwap?.ld ?? toolchain.ld,
++    ld,
+     // Cross strips: linux-gnu uses <triple>-strip (GNU, handles -R .eh_frame
+     // fully; host strip rejects foreign-arch ELF); other cross targets use
+     // llvm-strip. Hardened: llvm-strip, native or cross. Removing a mapped section makes GNU strip write
+     // new program headers, without PT_GNU_RELRO.
+     strip:
+-      ld64StripSwap?.strip ??
++      (darwinCross ? toolchain.llvmStrip : undefined) ??
+       (hardened ? toolchain.llvmStrip : undefined) ??
+       (crossTarget !== undefined
+         ? linux && abi === "gnu" && existsSync(`/usr/bin/${crossTarget}-strip`)
+@@ -1853,12 +1850,10 @@ export function bunExeName(cfg: Config): string {
+ }
+ 
+ /**
+- * An lld does the link: every one but a native macOS link, which goes through Apple's ld. That linker takes none of
+- * lld's LTO-level or ICF options (it runs clang's libLTO at its default level and has no ICF), so flags.ts states
+- * those only where this holds. Lives here (not flags.ts) because `trimmable` is resolved from it.
++ * On macOS, an empty linker path tells clang to invoke Apple's ld.
+  */
+-export function linksWithLld(c: Pick<Config, "darwin" | "crossTarget">): boolean {
+-  return !c.darwin || c.crossTarget !== undefined;
++export function linksWithLld(c: Pick<Config, "darwin" | "ld">): boolean {
++  return !c.darwin || c.ld !== "";
+ }
+ 
+ /**
+diff --git a/scripts/build/flags.ts b/scripts/build/flags.ts
+index 7001dc2b4b..7a7d8907eb 100644
+--- a/scripts/build/flags.ts
++++ b/scripts/build/flags.ts
+@@ -78,9 +78,9 @@ export interface Flag {
+  */
+ export const cpuTargetFlags: Flag[] = [
+   {
+-    flag: "-mcpu=apple-m1",
++    flag: `-mcpu=${process.env.BUN_ENGINE_DARWIN_ARM64_CPU ?? "apple-m1"}`,
+     when: c => c.darwin && c.arm64,
+-    desc: "Target Apple M1 (works on all Apple Silicon)",
++    desc: "Target the Bun Engine CPU or Apple M1",
+   },
+   {
+     flag: "-march=armv8-a+crc",
+@@ -211,19 +211,8 @@ export const globalFlags: Flag[] = [
+     desc: "FreeBSD: expose BSD typedefs (u_long etc.) in <sys/types.h>",
+   },
+   {
+-    // macOS cross-compile: C++ must see Apple's libc++ from the SDK and
+-    // nothing from the build host. Left to its defaults, clang prefers its
+-    // own toolchain libc++ headers (<llvm>/include/c++/v1) — a newer libc++
+-    // than the OS dylib the SDK's libc++.tbd describes, so compiles pick up
+-    // out-of-line symbols (e.g. std::__hash_memory, added in libc++ 19) that
+-    // Apple's libc++ never exports → undefined symbols at link. On CI images
+-    // with a host GCC install the driver also injects the host's
+-    // /usr/include/c++/N and /usr/include into the search list (the FreeBSD
+-    // block above documents the same behaviour; -nostdlibinc alone did not
+-    // stop it there either), which breaks the SDK headers' #include_next
+-    // chains. So drop every default include dir (-nostdinc) and rebuild the
+-    // exact list Apple's own driver uses: SDK libc++ → clang builtins → SDK
+-    // libc → SDK frameworks. Native darwin builds keep the default search.
++    // use the platform SDK libc++ availability for the deployment target even
++    // with a standalone clang that ships newer libc++ headers.
+     flag: c => [
+       "-nostdinc",
+       "-isystem",
+@@ -235,10 +224,9 @@ export const globalFlags: Flag[] = [
+       "-iframework",
+       join(c.osxSysroot!, "System", "Library", "Frameworks"),
+     ],
+-    when: c =>
+-      c.darwin && c.crossTarget !== undefined && c.osxSysroot !== undefined && c.clangResourceDir !== undefined,
++    when: c => c.darwin && c.osxSysroot !== undefined && c.clangResourceDir !== undefined,
+     lang: "cxx",
+-    desc: "macOS cross: only the SDK's (Apple) libc++/libc/framework headers + clang builtins",
++    desc: "macOS: deployment-aware SDK headers and clang builtins",
+   },
+ 
+   {
+@@ -1222,8 +1210,8 @@ export const linkerFlags: Flag[] = [
+     // unsigned binaries fine, an ad-hoc signature buys nothing there, and
+     // the CodeDirectory costs 32 bytes per 4 KB page ≈ 0.8% of the binary).
+     flag: "-Wl,-adhoc_codesign",
+-    when: c => c.darwin && c.crossTarget !== undefined && c.arm64,
+-    desc: "macOS arm64 cross-link: emit an ad-hoc LC_CODE_SIGNATURE for macho-postlink to replace",
++    when: c => c.darwin && linksWithLld(c) && c.arm64,
++    desc: "macOS arm64 lld: emit an ad-hoc LC_CODE_SIGNATURE for macho-postlink to replace",
+   },
+   {
+     // `bun build --compile` grows the __BUN placeholder segment in place and
+@@ -1238,8 +1226,8 @@ export const linkerFlags: Flag[] = [
+     // holds a single 8-byte JSC::SourceProfiler hook and is only meaningful
+     // as a dyld-shared-cache page-grouping hint, which executables don't use.
+     flag: "-Wl,-rename_segment,__DATA_DIRTY,__DATA",
+-    when: c => c.darwin && c.crossTarget !== undefined,
+-    desc: "macOS cross-link: keep __BUN as the last content segment so `bun build --compile` can grow it",
++    when: c => c.darwin && linksWithLld(c),
++    desc: "macOS lld: keep __BUN as the last content segment so `bun build --compile` can grow it",
+   },
+   {
+     // Identical-code folding, on top of -dead_strip: dead_strip removes
+@@ -1248,33 +1236,29 @@ export const linkerFlags: Flag[] = [
+     // never taken, per the -faddrsig table in globalFlags — the aggressive
+     // mode is what folded callBigIntConstructor into constructBigInt on
+     // Windows (/OPT:ICF) and broke `expect.any()`. Matches the Linux
+-    // release link's -Wl,-icf=safe. lld-only: Apple's ld has no ICF, so
+-    // this is a cross-only divergence (smaller binary than native). The
+-    // prebuilt WebKit archives are compiled with -faddrsig too, so WebKit
+-    // code participates in the folding.
++    // release link's -Wl,-icf=safe. the prebuilt WebKit archives also carry
++    // address-significance tables.
+     flag: c => `-Wl,--icf=${icfMode(c)}`,
+     when: c => c.darwin && linksWithLld(c),
+-    desc: "macOS cross-link: fold identical address-insignificant functions (release)",
++    desc: "macOS lld: fold identical address-insignificant functions (release)",
+   },
+   {
+     // -ld_new selects Apple's new linker — only meaningful (and only
+     // understood) when Apple's ld driver does the link. ld64.lld (the
+     // cross-link path) parses it as `-l d_new` and fails.
+     flag: "-Wl,-ld_new",
+-    when: c => c.darwin && c.crossTarget === undefined,
+-    desc: "Use new Apple linker (native darwin links only)",
+-  },
+-  {
+-    // Cross-link from a non-darwin host: same pattern as Android/FreeBSD —
+-    // target triple + explicit linker. -isysroot is added by the deployment-
+-    // target flag below; the clang driver forwards it to ld64.lld as
+-    // -syslibroot. -mlinker-version≥520 makes the driver emit the modern
+-    // -platform_version argument ld64.lld requires (without it the driver
+-    // assumes an ancient host ld64 and emits nothing usable); the exact
+-    // value only gates driver behavior, so track a recent ld64 release.
+-    flag: c => [`--target=${c.crossTarget!}`, "-mlinker-version=705", `--ld-path=${c.ld}`],
+-    when: c => c.darwin && c.crossTarget !== undefined,
+-    desc: "macOS cross-link: target triple + ld64.lld + modern linker arg style",
++    when: c => c.darwin && !linksWithLld(c),
++    desc: "Use new Apple linker",
++  },
++  {
++    // clang emits the -platform_version required by ld64.lld starting at 520.
++    flag: c => [
++      ...(c.crossTarget ? [`--target=${c.crossTarget}`] : []),
++      "-mlinker-version=705",
++      `--ld-path=${c.ld}`,
++    ],
++    when: c => c.darwin && linksWithLld(c),
++    desc: "macOS lld: select the linker and modern linker arg style",
+     toolchain: true,
+   },
+   {
+@@ -1708,7 +1692,7 @@ function linkRunsLto(c: Config): boolean {
+  * x86-64's variable-length encoding).
+  */
+ function ltoLevel(c: Config): 2 | 3 {
+-  return c.darwin && c.arm64 && c.lto && c.release ? 3 : 2;
++  return c.darwin && c.crossTarget !== undefined && c.arm64 && c.lto && c.release ? 3 : 2;
+ }
+ 
+ /**
+diff --git a/scripts/build/shims.ts b/scripts/build/shims.ts
+index 0fd46b7473..e4a3cbdba3 100644
+--- a/scripts/build/shims.ts
++++ b/scripts/build/shims.ts
+@@ -11,14 +11,14 @@
+  */
+ 
+ import { resolve } from "node:path";
+-import type { Config } from "./config.ts";
++import { linksWithLld, type Config } from "./config.ts";
+ import { DARWIN_STACK_SIZE } from "./flags.ts";
+ import type { Graph } from "./graph.ts";
+ import { quote } from "./shell.ts";
+ import { toolIdentityFile } from "./tools.ts";
+ 
+ /**
+- * macOS-from-Linux cross links need a post-link fixup pass over every
++ * ld64.lld links need a post-link fixup pass over every
+  * Mach-O executable they produce (the linked bun-profile/bun-debug AND the
+  * stripped bun):
+  *
+@@ -41,7 +41,7 @@ import { toolIdentityFile } from "./tools.ts";
+  * postlink $out ...`.
+  */
+ export function needsMachoPostlink(cfg: Config): boolean {
+-  return cfg.darwin && cfg.crossTarget !== undefined;
++  return cfg.darwin && linksWithLld(cfg);
+ }
+ 
+ /** Host-compiled fixup tool. Lives next to the executables it patches. */
+diff --git a/scripts/build/tools.ts b/scripts/build/tools.ts
+index 2383ea9b93..075a76e230 100644
+--- a/scripts/build/tools.ts
++++ b/scripts/build/tools.ts
+@@ -615,12 +615,9 @@ export function resolveLlvmToolchain(
+     ld = ""; // darwin: unused
+   }
+ 
+-  // ld64.lld: lld's Mach-O port. Only used when a non-darwin host
+-  // cross-compiles FOR darwin (resolveConfig swaps it in as cfg.ld); the
+-  // target isn't known here, so resolve it opportunistically — it ships in
+-  // the same LLVM install as ld.lld, and the lookup is a handful of stats.
++  // the target isn't known here; resolve the Mach-O linker opportunistically
+   let ld64Lld: string | undefined;
+-  if (os !== "darwin" && os !== "windows") {
++  if (os !== "windows") {
+     ld64Lld = findLlvmTool("ld64.lld", paths, os, { checkVersion: false, required: false })?.path;
+   }
+ 
+diff --git a/src/aot/builtins/resolve.rs b/src/aot/builtins/resolve.rs
+index 94ad71eafa..7bb9e233ef 100644
+--- a/src/aot/builtins/resolve.rs
++++ b/src/aot/builtins/resolve.rs
+@@ -745,3 +745,9 @@ pub fn resolve_within(
+ ) -> ResolvedBuiltins {
+     resolver::run(input, Some(ranges), Some(facts))
+ }
++
++// a program built with BUN_AOT_REPLACE_WRITTEN may replace the built-in members it is seen writing
++pub fn replaces_written_builtins() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| std::env::var_os("BUN_AOT_REPLACE_WRITTEN").is_some())
++}
+diff --git a/src/aot/builtins/resolve/written_members.rs b/src/aot/builtins/resolve/written_members.rs
+index ea86ea6709..64091fdda4 100644
+--- a/src/aot/builtins/resolve/written_members.rs
++++ b/src/aot/builtins/resolve/written_members.rs
+@@ -1843,7 +1843,7 @@ impl Resolver<'_, '_> {
+     }
+ 
+     pub(super) fn collect_replaced_members(&mut self) {
+-        if !self.input.runs_tests {
++        if !self.input.runs_tests && !crate::builtins::resolve::replaces_written_builtins() {
+             return;
+         }
+         let mut found = WritesFound::default();
+diff --git a/src/aot/load/contents.rs b/src/aot/load/contents.rs
+index 68bf9f0a21..00ff8182e5 100644
+--- a/src/aot/load/contents.rs
++++ b/src/aot/load/contents.rs
+@@ -235,6 +235,10 @@ impl FoundInFiles {
+         };
+         let (builtins, contents) = (&source.builtins, &source.contents);
+         self.names_added.extend_from_slice(builtins.names_added());
++        if !input.is_test_run && crate::builtins::resolve::replaces_written_builtins() {
++            (self.replaced_members).extend_from_slice(builtins.replaced_members());
++            (self.opened_holders).extend_from_slice(builtins.opened_holders());
++        }
+         if input.is_test_run && input.whose[file.idx()] != WhoseFile::OfProduct {
+             (self.replaced_members).extend_from_slice(builtins.replaced_members());
+             (self.opened_holders).extend_from_slice(builtins.opened_holders());
+diff --git a/src/aot/report/causes.rs b/src/aot/report/causes.rs
+index 000a8d3721..93cb97a804 100644
+--- a/src/aot/report/causes.rs
++++ b/src/aot/report/causes.rs
+@@ -2081,6 +2081,7 @@ fn numbers_entry(totals: &ProgramTotals, causes: &[Vec<Cause>]) -> ReportEntry {
+     let (key, in_packages) = ("dependencyAccesses", without_fix.dependencies);
+     write_access_counts(&mut json, key, &totals.dependencies, in_packages);
+     write_level_counts(&mut json, "calls", &totals.program.calls);
++    write_level_counts(&mut json, "dependencyCalls", &totals.dependencies.calls);
+     json.number("causes", causes.iter().flatten().count() as u64);
+     ReportEntry::line(ExplainSet::JSON, json.finish())
+ }
+diff --git a/src/css/css_parser.rs b/src/css/css_parser.rs
+index 979533b732..9cf602889e 100644
+--- a/src/css/css_parser.rs
++++ b/src/css/css_parser.rs
+@@ -283,6 +283,7 @@ fn parse_at_rule<'bump, P: AtRuleParser<'bump>>(
+     input: &mut Parser<'_, 'bump>,
+     parser: &mut P,
+ ) -> CssResult<'bump, P::AtRule> {
++    input.record_syntax_span(start.position, 0, name);
+     let delimiters = Delimiters::SEMICOLON | Delimiters::CURLY_BRACKET;
+     let prelude: P::Prelude = match input.parse_until_before(delimiters, |input2: &mut Parser| {
+         P::parse_prelude(parser, name, input2)
+@@ -2164,9 +2165,53 @@ pub type BundlerStyleSheet<'bump> = StyleSheet<'bump, BundlerAtRule>;
+ pub type BundlerCssRuleList<'bump> = CssRuleList<'bump, BundlerAtRule>;
+ pub type BundlerCssRule<'bump> = CssRule<'bump, BundlerAtRule>;
+ 
++pub struct DeclarationSpan {
++    pub name: Box<[u8]>,
++    pub start: usize,
++    pub value: std::ops::Range<usize>,
++    pub grammar: u8,
++}
++
++// Check shorthand grammar that the emitter currently preserves as raw tokens.
++pub fn scan_declaration_grammar<'bump>(
++    grammar: u8,
++    name: &[u8],
++    value: &'bump [u8],
++    arena: &'bump Bump,
++) -> u8 {
++    let decoration = grammar == 1 && name.eq_ignore_ascii_case(b"text-decoration");
++    if !decoration && !(grammar == 2 && name.eq_ignore_ascii_case(b"transition")) {
++        return grammar;
++    }
++    let mut source = ParserInput::new(value, arena);
++    let mut parser = Parser::new(&mut source, None, ParserOpts::empty(), None);
++    let valid = parser.parse_until_before(Delimiters::BANG, |input| {
++        if decoration {
++            Ok(css_properties::text::valid_decoration_value(input))
++        } else {
++            Ok(input.parse_comma_separated(css_properties::transition::Transition::parse_with_behavior).is_ok())
++        }
++    }).unwrap_or(false);
++    if valid { 3 } else { 2 }
++}
++
++pub struct RuleSpan {
++    pub range: std::ops::Range<usize>,
++    pub declarations_only: bool,
++}
++
++pub struct SyntaxSpan {
++    pub name: Box<[u8]>,
++    pub start: usize,
++    pub kind: u8,
++}
++
+ /// Additional data we don't want stored on the stylesheet
+ #[derive(Default)]
+ pub struct StylesheetExtra<'bump> {
++    pub syntax_spans: Option<Vec<SyntaxSpan>>,
++    pub declaration_spans: Option<Vec<DeclarationSpan>>,
++    pub rule_spans: Option<Vec<RuleSpan>>,
+     /// Used when css modules is enabled
+     pub symbols: SymbolList<'bump>,
+     /// A value holds `revert-rule`, which rolls back the style rule that holds it.
+@@ -2174,6 +2219,10 @@ pub struct StylesheetExtra<'bump> {
+ }
+ 
+ pub struct ParserExtra<'bump> {
++    pub(crate) syntax_spans: Option<Vec<SyntaxSpan>>,
++    pub(crate) declaration_spans: Option<Vec<DeclarationSpan>>,
++    pub(crate) declaration_grammar: u8,
++    pub(crate) declaration_value_end: Option<usize>,
+     pub(crate) symbols: SymbolList<'bump>,
+     pub(crate) local_scope: LocalScope,
+     pub(crate) source_index: SrcIndex,
+@@ -2533,6 +2582,10 @@ mod stylesheet_impl {
+             check_input_len(code)?;
+             let mut composes = ComposesMap::default();
+             let mut parser_extra = ParserExtra {
++                declaration_spans: options.collect_declaration_spans.then(Vec::new),
++                syntax_spans: options.collect_declaration_spans.then(Vec::new),
++                declaration_grammar: 0,
++                declaration_value_end: None,
+                 local_scope: LocalScope::default(),
+                 symbols: SymbolList::default(),
+                 source_index,
+@@ -2578,7 +2631,12 @@ mod stylesheet_impl {
+             );
+             let mut rule_list_parser = StyleSheetParser::new(&mut parser, &mut rule_parser);
+ 
+-            while let Some(result) = rule_list_parser.next() {
++            let mut rule_spans = options.collect_declaration_spans.then(Vec::new);
++            loop {
++                let range_start = rule_spans.as_ref().map(|_| {
++                    (rule_list_parser.input.position(), rule_list_parser.parser.rules.v.len())
++                });
++                let Some(result) = rule_list_parser.next() else { break };
+                 if let Err(e) = result {
+                     let result_options = rule_list_parser.parser.options;
+                     if result_options.error_recovery {
+@@ -2587,6 +2645,24 @@ mod stylesheet_impl {
+                     }
+                     return Err(Err::from_parse_error(e));
+                 }
++                if let (Some(spans), Some((start, count))) = (rule_spans.as_mut(), range_start) {
++                    let rules = &rule_list_parser.parser.rules.v;
++                    if rules.len() != count + 1 {
++                        continue;
++                    }
++                    let declarations_only = match &rules[count] {
++                        css_rules::CssRule::Style(style) => style.rules.v.is_empty(),
++                        css_rules::CssRule::Property(_) => true,
++                        css_rules::CssRule::Media(media) => media.rules.v.iter().all(|rule|
++                            matches!(rule, css_rules::CssRule::Style(style) if style.rules.v.is_empty())
++                        ),
++                        _ => false,
++                    };
++                    spans.push(RuleSpan {
++                        range: start..rule_list_parser.input.position(),
++                        declarations_only,
++                    });
++                }
+             }
+             if parser.input.out_of_stack {
+                 let e = parser.new_custom_error(ParserError::maximum_nesting_depth);
+@@ -2616,6 +2692,9 @@ mod stylesheet_impl {
+                     composes,
+                 },
+                 StylesheetExtra {
++                    declaration_spans: parser_extra.declaration_spans,
++                    rule_spans,
++                    syntax_spans: parser_extra.syntax_spans,
+                     symbols: parser_extra.symbols,
+                     may_revert_rule,
+                 },
+@@ -2633,6 +2712,10 @@ mod stylesheet_impl {
+         ) -> Maybe<StyleAttribute<'bump>, Err<ParserError<'bump>>> {
+             check_input_len(code)?;
+             let mut parser_extra = ParserExtra {
++                declaration_spans: options.collect_declaration_spans.then(Vec::new),
++                syntax_spans: options.collect_declaration_spans.then(Vec::new),
++                declaration_grammar: 0,
++                declaration_value_end: None,
+                 local_scope: LocalScope::default(),
+                 symbols: SymbolList::default(),
+                 source_index,
+@@ -2789,7 +2872,30 @@ where
+                                 (&mut *self.parser, name),
+                                 |(parser, name), input| {
+                                     input.expect_colon()?;
+-                                    P::parse_value(parser, name, input)
++                                    if input.extra.as_ref().is_none_or(|extra| extra.declaration_spans.is_none()) {
++                                        return P::parse_value(parser, name, input);
++                                    }
++                                    if let Some(extra) = input.extra.as_deref_mut() {
++                                        extra.declaration_grammar = 0;
++                                        extra.declaration_value_end = None;
++                                    }
++                                    let value_start = input.position();
++                                    let result = P::parse_value(parser, name, input);
++                                    if result.is_ok() {
++                                        let value_end = input.extra.as_ref()
++                                            .and_then(|extra| extra.declaration_value_end)
++                                            .unwrap_or_else(|| input.position());
++                                        let grammar = input.extra.as_ref().map_or(0, |extra| extra.declaration_grammar);
++                                        if let Some(spans) = input.extra.as_deref_mut().and_then(|extra| extra.declaration_spans.as_mut()) {
++                                            spans.push(DeclarationSpan {
++                                                name: name.into(),
++                                                start: start.position,
++                                                value: value_start..value_end,
++                                                grammar,
++                                            });
++                                        }
++                                    }
++                                    result
+                                 },
+                             )
+                         };
+@@ -2846,6 +2952,7 @@ where
+ // ───────────────────────────── ParserOptions ─────────────────────────────
+ 
+ pub struct ParserOptions<'a> {
++    pub collect_declaration_spans: bool,
+     /// Names the file in warnings and in CSS module hashes.
+     pub filename: &'a [u8],
+     /// Whether to enable [CSS modules](https://github.com/css-modules/css-modules).
+@@ -2893,6 +3000,7 @@ impl<'a> ParserOptions<'a> {
+ 
+     pub fn default(log: Option<&'a Log>) -> ParserOptions<'a> {
+         ParserOptions {
++            collect_declaration_spans: false,
+             filename: b"",
+             css_modules: None,
+             source_index: 0,
+@@ -2976,6 +3084,12 @@ pub struct Parser<'a, 'bump> {
+ }
+ 
+ impl<'a, 'bump> Parser<'a, 'bump> {
++    pub(crate) fn record_syntax_span(&mut self, start: usize, kind: u8, name: &[u8]) {
++        if let Some(spans) = self.extra.as_deref_mut().and_then(|extra| extra.syntax_spans.as_mut()) {
++            spans.push(SyntaxSpan { start, kind, name: name.into() });
++        }
++    }
++
+     pub(crate) fn add_symbol_for_name(
+         &mut self,
+         name: &'bump [u8],
+@@ -4021,6 +4135,19 @@ const MAX_ONE_B: u32 = 0x80;
+ const MAX_TWO_B: u32 = 0x800;
+ const MAX_THREE_B: u32 = 0x10000;
+ 
++pub fn identifier_tokens<'bump>(
++    source: &'bump [u8],
++    arena: &'bump Bump,
++) -> impl Iterator<Item = (std::ops::Range<usize>, &'bump [u8])> {
++    let mut tokenizer = Tokenizer::init_with_arena(source, arena);
++    std::iter::from_fn(move || loop {
++        let start = tokenizer.get_position();
++        if let Token::Ident(name) = tokenizer.next().ok()? {
++            return Some((start..tokenizer.get_position(), name));
++        }
++    })
++}
++
+ impl<'bump> Tokenizer<'bump> {
+     pub(crate) fn init_with_arena(src: &'bump [u8], arena: &'bump Bump) -> Tokenizer<'bump> {
+         Tokenizer {
+diff --git a/src/css/declaration.rs b/src/css/declaration.rs
+index b356e0fcb6..660111234d 100644
+--- a/src/css/declaration.rs
++++ b/src/css/declaration.rs
+@@ -347,6 +347,7 @@ where
+     let property = input.parse_until_before(delimiters, |input2: &mut css::Parser| {
+         css::Property::parse(property_id, input2, options)
+     })?;
++    let value_end = input.position();
+     let important = input
+         .try_parse(|i: &mut css::Parser| -> Result<()> {
+             i.expect_delim(b'!')?;
+@@ -358,6 +359,14 @@ where
+     if let (Some(class), css::Property::Composes(composes)) = (composing_class, &property) {
+         composes_ctx.record_composes(class, composes);
+     }
++    if let Some(extra) = input.extra.as_deref_mut().filter(|extra| extra.declaration_spans.is_some()) {
++        extra.declaration_value_end = Some(value_end);
++        extra.declaration_grammar = match &property {
++            css::Property::Custom(_) => 1,
++            css::Property::Unparsed(_) => 2,
++            _ => 3,
++        };
++    }
+     if important {
+         important_declarations.push(property);
+     } else {
+diff --git a/src/css/properties/property_table.rs b/src/css/properties/property_table.rs
+index bc6cbc1854..3a66d09e0a 100644
+--- a/src/css/properties/property_table.rs
++++ b/src/css/properties/property_table.rs
+@@ -6,7 +6,7 @@ use crate::css_values::ident::{NoneOrCustomIdentList, is_reserved_custom_ident};
+ use crate::css_values::image::Image;
+ use crate::css_values::length::{Length, LengthOrNumber, LengthPercentage, LengthPercentageOrAuto};
+ use crate::css_values::number::{CSSInteger, CSSNumber};
+-use crate::css_values::position::{HorizontalPosition, VerticalPosition};
++use crate::css_values::position::{HorizontalPosition, Position as PositionValue, VerticalPosition};
+ use crate::css_values::rect::Rect;
+ use crate::css_values::size::Size2D;
+ use crate::css_values::time::Time;
+@@ -144,6 +144,8 @@ macro_rules! define_properties {
+ 
+             fn value_to_css(&self, dest: &mut Printer) -> Result<(), PrintErr> {
+                 match self {
++                    // `none` is the empty list
++                    Property::BoxShadow(v) if v.0.is_empty() => dest.write_str("none"),
+                     $(Property::$Variant(v) => {
+                         css::generic::to_css(if_row_has!([$($Prefix)?] { &v.0 } else { v }), dest)
+                     })+
+@@ -237,7 +239,7 @@ define_properties! {
+     "background-origin": BackgroundOrigin(SmallList<background::BackgroundOrigin, 1>),
+     "background": Background(SmallList<background::Background<'bump>, 1>),
+ 
+-    "box-shadow": BoxShadow(SmallList<box_shadow::BoxShadow, 1>, VendorPrefix: WEBKIT | MOZ),
++    "box-shadow": BoxShadow(SmallList<box_shadow::BoxShadow, 1>, VendorPrefix: WEBKIT | MOZ) with parse_box_shadows,
+     "opacity": Opacity(AlphaValue),
+     "color": Color(CssColor),
+     "display": Display(display::Display),
+@@ -455,12 +457,12 @@ define_properties! {
+     "animation-name": AnimationName(SmallList<animation::AnimationName<'bump>, 1>, VendorPrefix: WEBKIT | MOZ | MS | O),
+ 
+     "transform": Transform(transform::TransformList, VendorPrefix: WEBKIT | MOZ | MS | O),
+-    "transform-origin": TransformOrigin(position::Position, VendorPrefix: WEBKIT | MOZ | MS | O),
++    "transform-origin": TransformOrigin(PositionValue, VendorPrefix: WEBKIT | MOZ | MS | O),
+     "transform-style": TransformStyle(transform::TransformStyle, VendorPrefix: WEBKIT | MOZ),
+     "transform-box": TransformBox(transform::TransformBox),
+     "backface-visibility": BackfaceVisibility(transform::BackfaceVisibility, VendorPrefix: WEBKIT | MOZ),
+     "perspective": Perspective(transform::Perspective, VendorPrefix: WEBKIT | MOZ),
+-    "perspective-origin": PerspectiveOrigin(position::Position, VendorPrefix: WEBKIT | MOZ),
++    "perspective-origin": PerspectiveOrigin(PositionValue, VendorPrefix: WEBKIT | MOZ),
+     "translate": Translate(transform::Translate),
+     "rotate": Rotate(transform::Rotate),
+     "scale": Scale(transform::Scale),
+@@ -477,7 +479,7 @@ define_properties! {
+     "mask-repeat": MaskRepeat(SmallList<background::BackgroundRepeat, 1>, VendorPrefix: WEBKIT),
+     "mask-position-x": MaskPositionX(SmallList<HorizontalPosition, 1>),
+     "mask-position-y": MaskPositionY(SmallList<VerticalPosition, 1>),
+-    "mask-position": MaskPosition(SmallList<position::Position, 1>, VendorPrefix: WEBKIT),
++    "mask-position": MaskPosition(SmallList<PositionValue, 1>, VendorPrefix: WEBKIT),
+     "mask-clip": MaskClip(SmallList<masking::MaskClip, 1>, VendorPrefix: WEBKIT),
+     "mask-origin": MaskOrigin(SmallList<masking::GeometryBox, 1>, VendorPrefix: WEBKIT),
+     "mask-size": MaskSize(SmallList<background::BackgroundSize, 1>, VendorPrefix: WEBKIT),
+@@ -518,6 +520,21 @@ fn parse_value<'bump, T: css::generic::ParseWithOptions<'bump>>(
+     input.expect_exhausted().is_ok().then_some(value)
+ }
+ 
++/// `parse_value` for `box-shadow`, whose `none` is the empty list.
++fn parse_box_shadows<'bump>(
++    input: &mut css::Parser<'_, 'bump>,
++    options: &css::ParserOptions,
++) -> Option<SmallList<box_shadow::BoxShadow, 1>> {
++    let none = input.try_parse(|input| {
++        input.expect_ident_matching(b"none")?;
++        input.expect_exhausted()
++    });
++    if none.is_ok() {
++        return Some(SmallList::init_capacity(0));
++    }
++    parse_value(input, options)
++}
++
+ /// `parse_value` for a property whose lengths and percentages have the range `[0,∞]`.
+ fn parse_non_negative<'bump, T: css::generic::ParseWithOptions<'bump>>(
+     input: &mut css::Parser<'_, 'bump>,
+diff --git a/src/css/properties/text.rs b/src/css/properties/text.rs
+index f3ac9b6a63..9d9626216d 100644
+--- a/src/css/properties/text.rs
++++ b/src/css/properties/text.rs
+@@ -5,6 +5,54 @@ use crate::Printer;
+ use crate::css_values::color::CssColor;
+ use crate::css_values::length::LengthValue as Length;
+ 
++pub(crate) fn valid_decoration_value(input: &mut css::Parser<'_, '_>) -> bool {
++    const EXCLUSIVE_LINE: u8 = 1 << 4;
++    const LINE: u8 = (EXCLUSIVE_LINE << 1) - 1;
++    const STYLE: u8 = 1 << 5;
++    const THICKNESS: u8 = 1 << 6;
++    const COLOR: u8 = 1 << 7;
++    const KEYWORDS: &[(&[u8], u8)] = &[
++        (b"underline", 1), (b"overline", 2), (b"line-through", 4), (b"blink", 8),
++        (b"none", EXCLUSIVE_LINE), (b"spelling-error", EXCLUSIVE_LINE),
++        (b"grammar-error", EXCLUSIVE_LINE),
++        (b"solid", STYLE), (b"double", STYLE), (b"dotted", STYLE),
++        (b"dashed", STYLE), (b"wavy", STYLE),
++        (b"auto", THICKNESS), (b"from-font", THICKNESS), (b"thin", THICKNESS),
++        (b"medium", THICKNESS), (b"thick", THICKNESS),
++    ];
++    let mut seen = 0;
++    while !input.is_exhausted() {
++        let state = input.state();
++        let keyword = input.expect_ident().ok().and_then(|name| {
++            KEYWORDS.iter().find_map(|&(keyword, flag)| name.eq_ignore_ascii_case(keyword).then_some(flag))
++        });
++        let flag = if let Some(flag) = keyword {
++            flag
++        } else {
++            input.reset(&state);
++            if seen & THICKNESS == 0
++                && input.try_parse(|parser| parser.parse_with_non_negative(
++                    true, css::css_values::length::LengthPercentage::parse,
++                )).is_ok()
++            {
++                THICKNESS
++            } else if seen & COLOR == 0 && input.try_parse(CssColor::parse).is_ok() {
++                COLOR
++            } else {
++                return false;
++            }
++        };
++        if seen & flag != 0
++            || flag == EXCLUSIVE_LINE && seen & LINE != 0
++            || flag & LINE != 0 && seen & EXCLUSIVE_LINE != 0
++        {
++            return false;
++        }
++        seen |= flag;
++    }
++    seen != 0
++}
++
+ /// A value for the [text-shadow](https://www.w3.org/TR/2020/WD-css-text-decor-4-20200506/#text-shadow-property) property.
+ #[derive(Clone, PartialEq)]
+ pub struct TextShadow {
+diff --git a/src/css/properties/transition.rs b/src/css/properties/transition.rs
+index bb0ae7c217..a5ecccb3d7 100644
+--- a/src/css/properties/transition.rs
++++ b/src/css/properties/transition.rs
+@@ -32,6 +32,12 @@ pub struct Transition<'bump> {
+     pub(crate) timing_function: EasingFunction,
+ }
+ 
++#[derive(Clone, Copy, crate::DefineEnumProperty)]
++enum TransitionBehavior {
++    Normal,
++    AllowDiscrete,
++}
++
+ impl<'bump> Transition<'bump> {
+     pub(crate) fn eql(&self, rhs: &Self) -> bool {
+         self == rhs
+@@ -45,6 +51,17 @@ impl<'bump> Transition<'bump> {
+     }
+ 
+     pub(crate) fn parse(parser: &mut Parser<'_, 'bump>) -> CssResult<'bump, Self> {
++        Self::parse_shorthand(parser, false)
++    }
++
++    pub(crate) fn parse_with_behavior(parser: &mut Parser<'_, 'bump>) -> CssResult<'bump, Self> {
++        Self::parse_shorthand(parser, true)
++    }
++
++    fn parse_shorthand(
++        parser: &mut Parser<'_, 'bump>,
++        mut allow_behavior: bool,
++    ) -> CssResult<'bump, Self> {
+         let mut property: Option<PropertyId> = None;
+         let mut duration: Option<Time> = None;
+         let mut delay: Option<Time> = None;
+@@ -72,6 +89,11 @@ impl<'bump> Transition<'bump> {
+                 }
+             }
+ 
++            if allow_behavior && parser.try_parse(TransitionBehavior::parse).is_ok() {
++                allow_behavior = false;
++                continue;
++            }
++
+             if property.is_none() {
+                 if let Ok(value) = parser.try_parse(PropertyId::parse) {
+                     property = Some(value);
+diff --git a/src/css/selectors/parser.rs b/src/css/selectors/parser.rs
+index d5ecd335bd..e7ea25ff81 100644
+--- a/src/css/selectors/parser.rs
++++ b/src/css/selectors/parser.rs
+@@ -3064,6 +3064,7 @@ pub(crate) fn parse_type_selector<'bump, Impl: BunSelectorImpl<'bump>>(
+     state: SelectorParsingState,
+     sink: &mut SelectorBuilder<'bump, Impl>,
+ ) -> CResult<'bump, bool> {
++    let start = input.position();
+     let result = match parse_qualified_name::<Impl>(parser, input, false) {
+         Ok(v) => v,
+         Err(e) => {
+@@ -3087,6 +3088,12 @@ pub(crate) fn parse_type_selector<'bump, Impl: BunSelectorImpl<'bump>>(
+             .new_custom_error(SelectorParseErrorKind::InvalidState.into_default_parser_error()));
+     }
+ 
++    if matches!(&namespace, QNamePrefix::ExplicitNamespace(..) |
++        QNamePrefix::ExplicitNoNamespace | QNamePrefix::ExplicitAnyNamespace)
++    {
++        input.record_syntax_span(start, 3, input.slice_from(start));
++    }
++
+     match namespace {
+         QNamePrefix::ImplicitAnyNamespace => {}
+         QNamePrefix::ImplicitDefaultNamespace(url) => {
+@@ -3211,6 +3218,7 @@ pub(crate) fn parse_one_simple_selector<'bump, Impl: BunSelectorImpl<'bump>>(
+                 }
+             };
+             let is_pseudo_element = !is_single_colon || is_css2_pseudo_element(name);
++            input.record_syntax_span(token_loc, if is_pseudo_element { 2 } else { 1 }, name);
+             if is_pseudo_element {
+                 // css-pseudo-4 allows `::before::marker` and `::after::marker`.
+                 let is_marker_of_generated_content = !is_functional
+diff --git a/src/jsc/VirtualMachine.rs b/src/jsc/VirtualMachine.rs
+index 42ed4b626d..18650dd1b9 100644
+--- a/src/jsc/VirtualMachine.rs
++++ b/src/jsc/VirtualMachine.rs
+@@ -1309,7 +1309,7 @@ impl VirtualMachine {
+     /// WebCore's `JSEventListener`) and JSC discards microtasks. Both the
+     /// ordinary teardown (after the stop phase) and a parent-terminated
+     /// worker's exit (before it) go through here.
+-    fn forbid_script(&self) {
++    pub fn forbid_script(&self) {
+         Zig__GlobalObject__forbidExecution(self.global());
+         self.handle.stop();
+     }
+@@ -2114,6 +2114,26 @@ impl VirtualMachine {
+         exit_code
+     }
+ 
++    /// Finish an embedded evaluation while preserving the process-wide HTTP thread.
++    ///
++    /// # Safety
++    /// On the owning thread after the host detached all callbacks and references.
++    /// The caller forbade script and holds the JSC API lock that teardown consumes.
++    pub unsafe fn destroy_embedded() {
++        let this = Self::get_mut_ptr();
++        unsafe {
++            let vm = &*this;
++            vm.is_shutting_down.set(true);
++            vm.run_cleanup_hooks();
++            vm.teardown(Teardown::Worker);
++            MAIN_THREAD_VM.store(core::ptr::null_mut(), core::sync::atomic::Ordering::Release);
++            VMHolder::set_cached_global_object(None);
++            // The embedder's log is process-static, unlike the worker's.
++            bun_core::heap::destroy(this);
++        }
++        VM.set(None);
++    }
++
+     /// Checkpoint + close the sqlite connections *this* VM opened, while it is
+     /// alive and no user script will touch them again. Never another VM's: a
+     /// worker still running when the main thread exits without joining it owns
+@@ -3597,7 +3617,7 @@ impl SharedResolution {
+     }
+ }
+ 
+-fn normalize_specifier_for_resolution<'a>(
++pub fn normalize_specifier_for_resolution<'a>(
+     specifier_: &'a [u8],
+     query_string: &mut &'a [u8],
+ ) -> &'a [u8] {
+@@ -4497,8 +4517,6 @@ impl VirtualMachine {
+         // returning the resolver result; `retry_on_not_found` is consumed on
+         // the first miss.
+         let mut retry_on_not_found = bun_paths::is_absolute(source_to_use);
+-        let bust_dir_cache =
+-            |dir: &[u8]| self.transpiler.with_mut(|t| t.resolver.bust_dir_cache(dir));
+         let result: bun_resolver::Result = loop {
+             let import_kind = if is_esm {
+                 bun_ast::ImportKind::Stmt
+@@ -4534,48 +4552,7 @@ impl VirtualMachine {
+                     }
+                     retry_on_not_found = false;
+ 
+-                    let path = bun_resolver::path_of_specifier(normalized_specifier, import_kind);
+-                    let bust_parent_from = |base: &[u8]| {
+-                        let parts = [top_level_dir, base, &path, b".."];
+-                        bust_dir_cache(&bun_paths::Path::resolve(&parts))
+-                    };
+-                    let busted = if bun_paths::is_absolute(normalized_specifier) {
+-                        // `load_as_file` caches the listing under the specifier's own slashes, so bust that key too.
+-                        let as_spelled = bun_paths::dirname_or_root(normalized_specifier);
+-                        bust_dir_cache(as_spelled) | bust_parent_from(source_to_use)
+-                    } else {
+-                        let mut busted_working_directory = false;
+-                        // The folder of a module of an executable stands for a folder on disk, and that is where the resolver has looked.
+-                        let is_in_executable =
+-                            bun_options_types::standalone_path::is_bun_standalone_file_path(
+-                                source_to_use,
+-                            );
+-                        let folder_on_disk = match self.standalone_module_graph {
+-                            Some(graph) if is_in_executable => {
+-                                let root = graph.root_on_disk();
+-                                let base = root.as_deref().unwrap_or(top_level_dir);
+-                                let mut folders = graph
+-                                    .directories_of_importer(source_to_use, base)
+-                                    .into_iter();
+-                                let found = self.transpiler.with_mut(|t| {
+-                                    folders.find(|it| {
+-                                        t.resolver.read_dir_info_ignore_error(it).is_some()
+-                                    })
+-                                });
+-                                // From there the resolver has gone on to the working directory.
+-                                if found.is_some() {
+-                                    busted_working_directory = bust_parent_from(top_level_dir);
+-                                }
+-                                Some(found.unwrap_or_else(|| top_level_dir.to_vec()))
+-                            }
+-                            _ => None,
+-                        };
+-                        bust_parent_from(folder_on_disk.as_deref().unwrap_or(source_to_use))
+-                            || busted_working_directory
+-                    };
+-
+-                    // Only re-query if we previously had something cached.
+-                    if busted {
++                    if self.refresh_resolution_cache(source_to_use, normalized_specifier, import_kind, [].into_iter()) {
+                         continue;
+                     }
+                     return Err(crate::CrateError::ModuleNotFound);
+@@ -4606,6 +4583,60 @@ impl VirtualMachine {
+         Ok(())
+     }
+ 
++    /// Refreshes cached directories visited by the failed resolution.
++    pub fn refresh_resolution_cache<'a>(
++        &self,
++        source_to_use: &[u8],
++        normalized_specifier: &[u8],
++        import_kind: bun_ast::ImportKind,
++        module_roots: impl Iterator<Item = &'a [u8]>,
++    ) -> bool {
++        let top_level_dir = self.top_level_dir();
++        let bust_dir_cache =
++            |dir: &[u8]| self.transpiler.with_mut(|t| t.resolver.bust_dir_cache(dir));
++        let path = bun_resolver::path_of_specifier(normalized_specifier, import_kind);
++        let bust_parent_from = |base: &[u8]| {
++            let parts = [top_level_dir, base, &path, b".."];
++            bust_dir_cache(&bun_paths::Path::resolve(&parts))
++        };
++        let busted = if bun_paths::is_absolute(normalized_specifier) {
++            // `load_as_file` caches the listing under the specifier's own slashes, so bust that key too.
++            let as_spelled = bun_paths::dirname_or_root(normalized_specifier);
++            bust_dir_cache(as_spelled) | bust_parent_from(source_to_use)
++        } else {
++            let mut busted_working_directory = false;
++            // The folder of a module of an executable stands for a folder on disk, and that is where the resolver has looked.
++            let is_in_executable =
++                bun_options_types::standalone_path::is_bun_standalone_file_path(source_to_use);
++            let folder_on_disk = match self.standalone_module_graph {
++                Some(graph) if is_in_executable => {
++                    let root = graph.root_on_disk();
++                    let base = root.as_deref().unwrap_or(top_level_dir);
++                    let mut folders = graph.directories_of_importer(source_to_use, base).into_iter();
++                    let found = self.transpiler.with_mut(|t| {
++                        folders.find(|it| t.resolver.read_dir_info_ignore_error(it).is_some())
++                    });
++                    // From there the resolver has gone on to the working directory.
++                    if found.is_some() {
++                        busted_working_directory = bust_parent_from(top_level_dir);
++                    }
++                    Some(found.unwrap_or_else(|| top_level_dir.to_vec()))
++                }
++                _ => None,
++            };
++            bust_parent_from(folder_on_disk.as_deref().unwrap_or(source_to_use))
++                || busted_working_directory
++        };
++        let busted_dependency_dirs = self.transpiler.with_mut(|transpiler| {
++            transpiler.resolver.refresh_dependency_directories(
++                source_to_use,
++                normalized_specifier,
++                module_roots,
++            )
++        });
++        busted || busted_dependency_dirs
++    }
++
+     /// `import { assert } from "vitest"` imports "chai". pnpm links it next to vitest, not into the project's node_modules.
+     fn resolve_chai_next_to_vitest(
+         &self,
+diff --git a/src/jsc/bindings/BunCompiledModules.cpp b/src/jsc/bindings/BunCompiledModules.cpp
+index ee978361f5..ba6d67e665 100644
+--- a/src/jsc/bindings/BunCompiledModules.cpp
++++ b/src/jsc/bindings/BunCompiledModules.cpp
+@@ -2709,6 +2709,14 @@ extern "C" bool Bun__AOT__omitsFunctionSource(BunAOTBytes image)
+     return reinterpret_cast<const JSC::AOT::ImageHeader*>(bytes.data())->options.omitsFunctionSource;
+ }
+ 
++extern "C" bool Bun__AOT__usesWideReferences(BunAOTBytes image)
++{
++    std::span<const uint8_t> bytes { image.ptr, image.len };
++    if (!JSC::AOT::Image::flags(bytes))
++        return false;
++    return reinterpret_cast<const JSC::AOT::ImageHeader*>(bytes.data())->options.useWideReferences();
++}
++
+ extern "C" bool Bun__AOT__tryReservePagesForNewThread(void** pages, bool threadsAreEnding)
+ {
+     JSC::AOT::PagesForNewThread result = JSC::AOT::tryReservePagesForNewThread(threadsAreEnding);
+diff --git a/src/jsc/bindings/ZigGlobalObject.cpp b/src/jsc/bindings/ZigGlobalObject.cpp
+index e94aff2b55..9c250d9217 100644
+--- a/src/jsc/bindings/ZigGlobalObject.cpp
++++ b/src/jsc/bindings/ZigGlobalObject.cpp
+@@ -357,11 +357,11 @@ extern "C" bool Bun__isOptionThatCompiledCodeDoesNotTake(const char* entry)
+ }
+ #endif
+ 
+-extern "C" void JSCInitialize(const char* envp[], size_t envc, void (*onCrash)(const char* ptr, size_t length), bool evalMode, bool oneShotStartup, bool shortLivedGlobals, bool runsCompiledCode, bool locksBuiltins, bool isCompiler)
++extern "C" void JSCInitialize(const char* envp[], size_t envc, void (*onCrash)(const char* ptr, size_t length), bool evalMode, bool oneShotStartup, bool shortLivedGlobals, bool runsCompiledCode, bool runsWideProgram, bool locksBuiltins, bool isCompiler)
+ {
+     static std::once_flag jsc_init_flag;
+     // NOLINTBEGIN
+-    std::call_once(jsc_init_flag, [evalMode, oneShotStartup, shortLivedGlobals, runsCompiledCode, locksBuiltins, isCompiler, envp, envc, onCrash]() {
++    std::call_once(jsc_init_flag, [evalMode, oneShotStartup, shortLivedGlobals, runsCompiledCode, runsWideProgram, locksBuiltins, isCompiler, envp, envc, onCrash]() {
+         locksBuiltinsWithoutImage = locksBuiltins;
+         if (locksBuiltins)
+             JSC::AOT::lockBuiltinsWithoutImage();
+@@ -491,6 +491,9 @@ extern "C" void JSCInitialize(const char* envp[], size_t envc, void (*onCrash)(c
+                     }
+                 }
+             }
++            // after the loop: jsc reserves the cage for any nonzero size, and a program built with --aot-huge-heap never uses it
++            if (runsWideProgram)
++                JSC::Options::markedBlockCageSizeInMB() = 0;
+             if (const char8_t* directory = JSC::Options::samplingProfilerPath()) {
+                 s_samplingProfilerDirectory = directory;
+                 JSC::Options::samplingProfilerPath() = nullptr;
+@@ -528,7 +531,7 @@ extern "C" void JSCInitialize(const char* envp[], size_t envc, void (*onCrash)(c
+             }
+             JSC::Options::assertOptionsAreCoherent();
+         }); // end JSC::initialize lambda
+-        if (runsCompiledCode)
++        if (runsCompiledCode && !runsWideProgram)
+             Bun::initializeCellCage();
+ 
+ #if OS(WINDOWS) && (CPU(X86_64) || CPU(ARM64))
+diff --git a/src/jsc/bindings/bindings.cpp b/src/jsc/bindings/bindings.cpp
+index 2089b46ddb..2aa6075759 100644
+--- a/src/jsc/bindings/bindings.cpp
++++ b/src/jsc/bindings/bindings.cpp
+@@ -8,6 +8,10 @@
+  *      can be disabled if necessary. Consult cppbind.ts for details.
+  */
+ #include "root.h"
++#if OS(DARWIN)
++#include <dispatch/dispatch.h>
++#include <pthread.h>
++#endif
+ 
+ #include "JavaScriptCore/ErrorType.h"
+ #include "JavaScriptCore/TopExceptionScope.h"
+@@ -5485,6 +5489,92 @@ extern "C" void JSC__VM__getAPILock(JSC::VM* vm)
+     vm->apiLock().lock();
+ }
+ 
++// held by an embedding host while it is not ticking, so the API lock's release
++// at the end of a C API call never drains microtasks behind the host's back
++static JSC::VM::DrainMicrotaskDelayScope* embedMicrotaskDelay;
++
++extern "C" void BunEmbed__delayMicrotasks(JSC::VM* vm)
++{
++    embedMicrotaskDelay = new JSC::VM::DrainMicrotaskDelayScope(*vm);
++}
++
++extern "C" void BunEmbed__undelayMicrotasks()
++{
++    delete std::exchange(embedMicrotaskDelay, nullptr);
++}
++
++#if OS(DARWIN)
++struct EmbedWakeup {
++    dispatch_source_t source;
++    void (*callback)(void*);
++    void* user;
++    bool suspended = false;
++};
++static EmbedWakeup* embedWakeup;
++
++extern "C" void BunEmbed__setWakeup(int fd, void (*callback)(void*), void* user)
++{
++    RELEASE_ASSERT(pthread_main_np());
++    if (auto* previous = std::exchange(embedWakeup, nullptr)) {
++        dispatch_source_cancel(previous->source);
++        if (previous->suspended)
++            dispatch_resume(previous->source);
++        dispatch_release(previous->source);
++    }
++    if (!callback)
++        return;
++    auto* registration = new EmbedWakeup {
++        dispatch_source_create(DISPATCH_SOURCE_TYPE_READ, fd, 0, dispatch_get_main_queue()), callback, user
++    };
++    RELEASE_ASSERT(registration->source);
++    embedWakeup = registration;
++    dispatch_set_context(registration->source, registration);
++    dispatch_source_set_event_handler_f(registration->source, [](void* context) {
++        auto* registration = static_cast<EmbedWakeup*>(context);
++        if (embedWakeup != registration)
++            return;
++        dispatch_suspend(registration->source);
++        registration->suspended = true;
++        registration->callback(registration->user);
++    });
++    dispatch_source_set_cancel_handler_f(registration->source, [](void* context) {
++        delete static_cast<EmbedWakeup*>(context);
++    });
++    dispatch_resume(registration->source);
++}
++
++extern "C" void BunEmbed__rearmWakeup()
++{
++    if (embedWakeup && embedWakeup->suspended) {
++        embedWakeup->suspended = false;
++        dispatch_resume(embedWakeup->source);
++    }
++}
++#endif
++
++extern "C" __attribute__((visibility("default"))) void bun_embed_lock(JSC::JSGlobalObject* globalObject)
++{
++    globalObject->vm().apiLock().lock();
++}
++
++extern "C" __attribute__((visibility("default"))) void bun_embed_unlock(JSC::JSGlobalObject* globalObject)
++{
++    globalObject->vm().apiLock().unlock();
++}
++
++// this fork runs a class's property callbacks with the API lock held, where
++// upstream drops it. a host whose callback can wait on another thread that
++// uses JSC (react native creating a main-queue module) drops it around that wait
++extern "C" __attribute__((visibility("default"))) void* bun_embed_drop_locks(JSC::JSGlobalObject* globalObject)
++{
++    return new JSC::JSLock::DropAllLocks(globalObject->vm());
++}
++
++extern "C" __attribute__((visibility("default"))) void bun_embed_grab_locks(void* dropper)
++{
++    delete static_cast<JSC::JSLock::DropAllLocks*>(dropper);
++}
++
+ extern "C" void JSC__VM__releaseAPILock(JSC::VM* vm)
+ {
+     // https://github.com/WebKit/WebKit/blob/6cb5017d237ef7cb898582a22f05acca22322845/Source/JavaScriptCore/runtime/JSLock.cpp#L72
+@@ -7598,3 +7688,73 @@ extern "C" void JSC__ArrayBuffer__asBunArrayBuffer(JSC::ArrayBuffer* self, Bun__
+     out->resizable = self->isResizableOrGrowableShared();
+     out->pinned = false;
+ }
++#include <JavaScriptCore/APICast.h>
++
++// a host's view of its workers: a hook as each starts, and tasks posted to any context by its id
++// from any thread, through WebCore's postTaskTo.
++static Lock embedWorkerStartedLock;
++static void (*embedWorkerStarted)(JSGlobalContextRef, uint32_t, void*) WTF_GUARDED_BY_LOCK(embedWorkerStartedLock);
++static void* embedWorkerStartedUser WTF_GUARDED_BY_LOCK(embedWorkerStartedLock);
++
++extern "C" __attribute__((visibility("default"))) void bun_embed_set_worker_started(void (*started)(JSGlobalContextRef, uint32_t, void*), void* user)
++{
++    Locker locker { embedWorkerStartedLock };
++    embedWorkerStarted = started;
++    embedWorkerStartedUser = user;
++}
++
++extern "C" void BunEmbed__workerStarted(JSC::JSGlobalObject* globalObject)
++{
++    void (*started)(JSGlobalContextRef, uint32_t, void*);
++    void* user;
++    {
++        Locker locker { embedWorkerStartedLock };
++        started = embedWorkerStarted;
++        user = embedWorkerStartedUser;
++    }
++    if (!started)
++        return;
++    auto* global = static_cast<Zig::GlobalObject*>(globalObject);
++    started(toGlobalRef(global), global->scriptExecutionContext()->identifier(), user);
++}
++
++namespace {
++// runs its task once: on the context's thread, or with no context when it never will
++class EmbedTask {
++public:
++    EmbedTask(void (*run)(JSGlobalContextRef, void*), void* data)
++        : m_run(run)
++        , m_data(data)
++    {
++    }
++    EmbedTask(EmbedTask&& other)
++        : m_run(std::exchange(other.m_run, nullptr))
++        , m_data(other.m_data)
++    {
++    }
++    EmbedTask(const EmbedTask&) = delete;
++    ~EmbedTask()
++    {
++        if (m_run)
++            m_run(nullptr, m_data);
++    }
++    void run(WebCore::ScriptExecutionContext& context)
++    {
++        auto* global = context.jsGlobalObject();
++        if (!global || context.isJSExecutionForbidden())
++            return;
++        std::exchange(m_run, nullptr)(toGlobalRef(global), m_data);
++    }
++
++private:
++    void (*m_run)(JSGlobalContextRef, void*);
++    void* m_data;
++};
++}
++
++extern "C" __attribute__((visibility("default"))) void bun_embed_post(uint32_t id, void (*task)(JSGlobalContextRef, void*), void* data)
++{
++    WebCore::ScriptExecutionContext::postTaskTo(id, [task = EmbedTask(task, data)](WebCore::ScriptExecutionContext& context) mutable {
++        task.run(context);
++    });
++}
+diff --git a/src/jsc/bindings/c-bindings.cpp b/src/jsc/bindings/c-bindings.cpp
+index 86e826b495..60c577ced6 100644
+--- a/src/jsc/bindings/c-bindings.cpp
++++ b/src/jsc/bindings/c-bindings.cpp
+@@ -1295,13 +1295,51 @@ struct BlobHeader {
+ 
+ #if OS(DARWIN)
+ 
++#include <mach-o/dyld.h>
+ #include <mach-o/getsect.h>
+ #include <mach-o/ldsyms.h>
+ 
++// the host executable records the iOS platform even when Bun was built as macOS.
++extern "C" bool BunEmbed__isIOS()
++{
++    static const bool isIOS = [] {
++        auto* header = reinterpret_cast<const mach_header_64*>(_dyld_get_image_header(0));
++        auto* command = reinterpret_cast<const load_command*>(header + 1);
++        for (uint32_t i = 0; i < header->ncmds; ++i) {
++            if (command->cmd == LC_BUILD_VERSION) {
++                auto platform = reinterpret_cast<const build_version_command*>(command)->platform;
++                return platform == PLATFORM_IOS || platform == PLATFORM_IOSSIMULATOR;
++            }
++            command = reinterpret_cast<const load_command*>(reinterpret_cast<const char*>(command) + command->cmdsize);
++        }
++        return false;
++    }();
++    return isIOS;
++}
++
+ extern "C" BlobHeader __attribute__((section("__BUN,__bun"))) BUN_COMPILED = { 0, 0 };
+ 
++// An App Store binary may have only one executable segment, so an app built on
++// this runtime as a library carries its program in __TEXT,__bun of another image.
++static uint64_t* programInTextOfLoadedImage()
++{
++    for (uint32_t i = 0, count = _dyld_image_count(); i < count; i++) {
++        unsigned long size = 0;
++        auto* header = reinterpret_cast<const struct mach_header_64*>(_dyld_get_image_header(i));
++        uint8_t* data = getsectiondata(header, "__TEXT", "__bun", &size);
++        if (!data || size < sizeof(uint64_t))
++            continue;
++        auto* length = reinterpret_cast<uint64_t*>(data);
++        if (*length <= size - sizeof(uint64_t))
++            return length;
++    }
++    return nullptr;
++}
++
+ extern "C" uint64_t* Bun__getStandaloneModuleGraphMachoLength()
+ {
++    if (!BUN_COMPILED.size)
++        return programInTextOfLoadedImage();
+     // A corrupt file can claim any length, so check it against the section size from the load command.
+     unsigned long sectionSize = 0;
+     uint8_t* sectionData = getsectiondata(&_mh_execute_header, "__BUN", "__bun", &sectionSize);
+diff --git a/src/jsc/compiled_program.rs b/src/jsc/compiled_program.rs
+index a4751f8dd4..8d409c0196 100644
+--- a/src/jsc/compiled_program.rs
++++ b/src/jsc/compiled_program.rs
+@@ -45,6 +45,7 @@ unsafe extern "C" {
+     safe fn Bun__AOT__loadsCodeOutsideImage(image: FfiSlice<'_>) -> bool;
+     /// Not `safe fn`: past the header check it reads a C++ `bool` from the bytes unvalidated.
+     fn Bun__AOT__omitsFunctionSource(image: FfiSlice<'_>) -> bool;
++    safe fn Bun__AOT__usesWideReferences(image: FfiSlice<'_>) -> bool;
+     fn Bun__AOT__useNoImageOnThisThread(specifier: FfiSlice<'_>) -> bool;
+     safe fn Bun__AOT__imageCode() -> Bytes;
+     safe fn Bun__AOT__takePagesForTablesOfFirstThread();
+@@ -323,6 +324,11 @@ pub fn omits_function_source(program: &CompiledProgram) -> bool {
+     unsafe { Bun__AOT__omitsFunctionSource(image_of(program)) }
+ }
+ 
++/// Whether the program was built with `--aot-huge-heap`. `false` for an image `use_image` refuses.
++pub fn uses_wide_references(program: &CompiledProgram) -> bool {
++    Bun__AOT__usesWideReferences(image_of(program))
++}
++
+ /// Whether this executable can run a module of Bun's library that the program does not use.
+ pub fn can_load_unused_library_modules() -> bool {
+     if !bun_removable_features::RuntimeRequirement::WholeRuntime.is_available() {
+diff --git a/src/jsc/event_loop.rs b/src/jsc/event_loop.rs
+index b86bc17141..e46e17fe70 100644
+--- a/src/jsc/event_loop.rs
++++ b/src/jsc/event_loop.rs
+@@ -978,7 +978,7 @@ impl EventLoop {
+         unsafe { &mut *self.yield_tasks.as_ptr() }.push(task);
+     }
+ 
+-    pub(crate) fn has_yield_tasks(&self) -> bool {
++    pub fn has_yield_tasks(&self) -> bool {
+         self.yield_tasks.len() > 0 || self.owes_checkpoint.get()
+     }
+ 
+diff --git a/src/jsc/lib.rs b/src/jsc/lib.rs
+index d741c0568a..3833a2b439 100644
+--- a/src/jsc/lib.rs
++++ b/src/jsc/lib.rs
+@@ -486,6 +486,8 @@ pub struct InitializeOptions {
+     /// `bun test --isolate`/`--parallel`: each file gets a fresh global and per-global JIT code is discarded with it.
+     pub short_lived_globals: bool,
+     pub runs_compiled_code: bool,
++    /// The compiled program was built with `--aot-huge-heap`, so no address space is reserved for a cage around its heap.
++    pub runs_wide_program: bool,
+     pub locks_builtins: bool,
+     /// This process is `bun compile`: a release build of Bun takes no B3, Air or macro assembler option from `BUN_JSC_*`.
+     pub is_compiler: bool,
+@@ -511,6 +513,7 @@ pub fn initialize(options: InitializeOptions) {
+             options.one_shot,
+             options.short_lived_globals,
+             options.runs_compiled_code,
++            options.runs_wide_program,
+             options.locks_builtins,
+             options.is_compiler,
+         )
+@@ -1470,6 +1473,7 @@ unsafe extern "C" {
+         one_shot_startup: bool,
+         short_lived_globals: bool,
+         runs_compiled_code: bool,
++        runs_wide_program: bool,
+         locks_builtins: bool,
+         is_compiler: bool,
+     );
+diff --git a/src/jsc/web_worker.rs b/src/jsc/web_worker.rs
+index 0b347bf22e..0a95d458d1 100644
+--- a/src/jsc/web_worker.rs
++++ b/src/jsc/web_worker.rs
+@@ -254,6 +254,7 @@ unsafe extern "C" {
+     );
+     safe fn WebWorker__parentContextWillDestroy(proxy: *mut c_void);
+     safe fn WebWorker__entrySettled(global: &JSGlobalObject);
++    safe fn BunEmbed__workerStarted(global: &JSGlobalObject);
+     /// Loads `node:worker_threads` in this VM (it rebinds process stdio and
+     /// registers parentPort). May leave an exception pending.
+     safe fn Bun__Worker__loadNodeWorkerThreadsModule(global: &JSGlobalObject);
+@@ -1043,6 +1044,8 @@ impl WebWorker {
+ 
+         // 'online' before the entry runs, as in node: it precedes anything the entry posts.
+         WebWorker__workerThreadStarted(self.messaging_proxy);
++        // an embedding host installs its globals before the entry runs
++        BunEmbed__workerStarted(vm.global());
+ 
+         // `preloads` is owned by `self` (heap `WebWorker` outlives the VM).
+         // `preload: Vec<Box<[u8]>>` — clone the boxes (cheap, ≤handful).
+diff --git a/src/lint/driver/lib.rs b/src/lint/driver/lib.rs
+index eb5d36b0dc..72dd423711 100644
+--- a/src/lint/driver/lib.rs
++++ b/src/lint/driver/lib.rs
+@@ -51,3 +51,6 @@ pub use bun_lint::js_plugin;
+ pub(crate) use bun_lint::paths;
+ pub use bun_lint::paths::from_native as from_native_path;
+ pub use run::{Environment, Outcome, Script, Stream, reject_command_line, run};
++
++#[doc(hidden)]
++pub use lint::parse_estree;
+diff --git a/src/lint/driver/lint.rs b/src/lint/driver/lint.rs
+index 6d1d7d649e..e9926aef83 100644
+--- a/src/lint/driver/lint.rs
++++ b/src/lint/driver/lint.rs
+@@ -932,3 +932,45 @@ fn too_deep() -> LintMessage {
+ pub(crate) fn elapsed(started: Option<Instant>) -> u64 {
+     started.map_or(0, |started| started.elapsed().as_nanos() as u64)
+ }
++
++pub fn parse_estree(path: &[u8], text: &[u8]) -> Option<Vec<u8>> {
++    let language = bun_lint::language::LanguageOptions {
++        parser: Parser::TypeScript,
++        has_no_foreign_config: true,
++        ..Default::default()
++    };
++    let session = Session::new();
++    let atoms = bun_sema::atom::Interner::new_in(&session);
++    let how = language.parse_options(path);
++    let mut hir = bun_sema_parser::summarize_as(
++        how.dialect,
++        session.arena(),
++        path,
++        how.script_kind,
++        text,
++        &atoms,
++        how.experimental_decorators,
++        how.every_file_is_a_module,
++    );
++    hir.text = std::borrow::Cow::Borrowed(text);
++    if hir.ran_out_of_stack || hir.has_errors || hir.has_parse_diagnostics {
++        return None;
++    }
++    let mut recycled = Recycled::for_current_thread();
++    let bound = bind_for_lint_in(
++        &hir,
++        BindOptions {
++            emit_standard_class_fields: true,
++            before_es2020: false,
++            before_es2017: false,
++            runtime: None,
++        },
++        &atoms,
++        &mut recycled,
++    );
++    if bound.ran_out_of_stack {
++        return None;
++    }
++    let file = File::new(path, &hir, bound, &atoms, &language, None);
++    bun_lint::serialize_program_json(&file)
++}
+diff --git a/src/lint/estree/mod.rs b/src/lint/estree/mod.rs
+index 6d14e08921..80e4ce24c5 100644
+--- a/src/lint/estree/mod.rs
++++ b/src/lint/estree/mod.rs
+@@ -83,3 +83,66 @@ impl<'a> VNode<'a> {
+         }
+     }
+ }
++
++pub fn serialize_program_json<'a>(file: &'a File<'a>) -> Option<Vec<u8>> {
++    use bun_core::strings::Utf16OffsetTable;
++    use crate::{json::NestingLimit, options::Json};
++
++    fn node_json(
++        node: VNode<'_>,
++        offsets: &Utf16OffsetTable,
++        bom: u32,
++        limit: NestingLimit,
++    ) -> Option<Json> {
++        if !limit.has_more() {
++            return None;
++        }
++        let (kind, span) = node.type_and_span();
++        let start = offsets.to_utf16(span.start) + bom;
++        let end = offsets.to_utf16(span.end) + bom;
++        let mut props = vec![
++            (b"type".to_vec(), Json::String(kind.name().as_bytes().to_vec())),
++            (b"start".to_vec(), Json::Number(f64::from(start))),
++            (b"end".to_vec(), Json::Number(f64::from(end))),
++            (b"range".to_vec(), Json::Array(vec![
++                Json::Number(f64::from(start)),
++                Json::Number(f64::from(end)),
++            ])),
++        ];
++        for field in kind.fields() {
++            if field.is_hidden || !field.is_in(node.dialect()) {
++                continue;
++            }
++            let value = match (field.get)(node) {
++                Value::Undefined => continue,
++                Value::Null | Value::BigInt(_) => Json::Null,
++                Value::Bool(value) => Json::Bool(value),
++                Value::Number(value) => Json::Number(value),
++                Value::Str(value) => Json::String(value.to_vec()),
++                Value::Regex { .. } => Json::Object(Vec::new()),
++                Value::Object(Object::Regex { pattern, flags }) => Json::Object(vec![
++                    (b"pattern".to_vec(), Json::String(pattern.to_vec())),
++                    (b"flags".to_vec(), Json::String(flags.to_vec())),
++                ]),
++                Value::Object(Object::Template { cooked, raw }) => Json::Object(vec![
++                    (b"cooked".to_vec(), cooked.map_or(Json::Null, |s| Json::String(s.to_vec()))),
++                    (b"raw".to_vec(), Json::String(raw.to_vec())),
++                ]),
++                Value::Node(child) => node_json(child, offsets, bom, limit)?,
++                Value::Nodes(children) => Json::Array(children.map(|child| match child {
++                    Some(child) => node_json(child, offsets, bom, limit),
++                    None => Some(Json::Null),
++                }).collect::<Option<Vec<_>>>()?),
++            };
++            props.push((field.field.name().as_bytes().to_vec(), value));
++        }
++        Some(Json::Object(props))
++    }
++
++    let offsets = Utf16OffsetTable::without_bom(file.text());
++    let bom = u32::from(file.has_bom());
++    let tree = node_json(VNode::program(file), &offsets, bom, NestingLimit::new())?;
++    let mut out = Vec::new();
++    crate::linter::write_json(&mut out, &tree);
++    Some(out)
++}
+diff --git a/src/lint/lib.rs b/src/lint/lib.rs
+index d6a7bdbf0d..8d5761d59a 100644
+--- a/src/lint/lib.rs
++++ b/src/lint/lib.rs
+@@ -70,3 +70,6 @@ pub mod prelude {
+     pub use crate::tokens::{Token, TokenKind, Tokens, skip_trivia, skip_trivia_back};
+     pub use crate::utils::{self, ast_utils, eslint_utils, text, ts_utils};
+ }
++
++#[doc(hidden)]
++pub use estree::serialize_program_json;
+diff --git a/src/resolver/fs.rs b/src/resolver/fs.rs
+index 6034838dc1..d51259b5f0 100644
+--- a/src/resolver/fs.rs
++++ b/src/resolver/fs.rs
+@@ -374,12 +374,12 @@ impl DirEntry {
+     pub(crate) fn add_entry_with_store(
+         &mut self,
+         prev_map: Option<&mut dir_entry::EntryMap>,
+-        entry: &bun_sys::dir_iterator::IteratorResult<'_>,
++        name_slice: &[u8],
++        kind: bun_sys::FileKind,
+         filename_store: &mut FilenameStoreAppender,
+     ) -> crate::CrateResult<Option<&Entry>> {
+         use bun_sys::FileKind as DK;
+-        let name_slice = entry.name.slice_u8();
+-        let found_kind: Option<EntryKind> = match entry.kind {
++        let found_kind: Option<EntryKind> = match kind {
+             DK::Directory => Some(EntryKind::Dir),
+             DK::File => Some(EntryKind::File),
+ 
+diff --git a/src/resolver/lib.rs b/src/resolver/lib.rs
+index ff92d3785c..076b826e2c 100644
+--- a/src/resolver/lib.rs
++++ b/src/resolver/lib.rs
+@@ -160,6 +160,33 @@ pub mod fs {
+         pub filename_store: &'static FilenameStore,
+     }
+ 
++    pub trait EmbeddedFileSystem: Sync {
++        fn mount(&self) -> &'static [u8];
++        fn read(&self, path: &[u8]) -> Option<&[u8]>;
++        fn read_dir(&self, path: &[u8]) -> Option<Vec<(Box<[u8]>, bool)>>;
++    }
++
++    static EMBEDDED: std::sync::OnceLock<&'static dyn EmbeddedFileSystem> =
++        std::sync::OnceLock::new();
++
++    pub fn set_embedded_filesystem(files: &'static dyn EmbeddedFileSystem) {
++        let _ = EMBEDDED.set(files);
++    }
++
++    pub(crate) fn embedded_filesystem(path: &[u8]) -> Option<&'static dyn EmbeddedFileSystem> {
++        let files = *EMBEDDED.get()?;
++        let mount = files.mount();
++        let is_mount = if cfg!(windows) && path.len() == mount.len() {
++            path.iter()
++                .zip(mount)
++                .all(|(&a, &b)| a.eq_ignore_ascii_case(&b) || a == b'\\' && b == b'/')
++        } else {
++            path == mount
++        };
++        (is_mount || bun_options_types::standalone_path::is_bun_standalone_file_path(path))
++            .then_some(files)
++    }
++
+     // Global mutable singleton.
+     // `RacyCell` is the alias-safe static cell — `init()` is the only writer,
+     // serialized at startup; readers go through `get()`.
+@@ -863,7 +890,7 @@ pub mod fs {
+ 
+         /// Iterate `handle` and populate a
+         /// fresh `DirEntry` (re-using `prev_map` Entry slots where the name matches).
+-        fn readdir<I: DirEntryIterator>(
++        pub(crate) fn readdir<I: DirEntryIterator>(
+             &self,
+             mut prev_map: Option<&mut dir_entry::EntryMap>,
+             dir_: &'static [u8],
+@@ -871,14 +898,41 @@ pub mod fs {
+             handle: &bun_sys::Dir,
+             iterator: &mut I,
+         ) -> crate::CrateResult<DirEntry> {
+-            let mut iter = bun_sys::iterate_dir(handle.fd());
+             let mut dir = DirEntry::init(dir_, generation);
+             let mut filename_store = FilenameStoreAppender::new();
++            if let Some(filesystem) = embedded_filesystem(dir_) {
++                // embedded directory contents live for the lifetime of the executable.
++                dir.generation = Generation::MAX;
++                let entries = filesystem
++                    .read_dir(dir_)
++                    .ok_or(crate::Error::Sys(bun_errno::SystemErrno::ENOENT))?;
++                for (name, is_dir) in entries {
++                    let kind = if is_dir {
++                        bun_sys::FileKind::Directory
++                    } else {
++                        bun_sys::FileKind::File
++                    };
++                    if let Some(entry) = dir.add_entry_with_store(
++                        prev_map.as_deref_mut(),
++                        &name,
++                        kind,
++                        &mut filename_store,
++                    )? {
++                        iterator.next(self, entry);
++                    }
++                }
++                return Ok(dir);
++            }
++
++            let mut iter = bun_sys::iterate_dir(handle.fd());
+             while let Some(entry_) = iter.next()? {
+                 // debug("readdir entry {}", BStr::new(entry_.name.slice()));
+-                if let Some(entry) =
+-                    dir.add_entry_with_store(prev_map.as_deref_mut(), &entry_, &mut filename_store)?
+-                {
++                if let Some(entry) = dir.add_entry_with_store(
++                    prev_map.as_deref_mut(),
++                    entry_.name.slice_u8(),
++                    entry_.kind,
++                    &mut filename_store,
++                )? {
+                     iterator.next(self, entry);
+                 }
+             }
+@@ -981,6 +1035,8 @@ pub mod fs {
+             let mut opened = None;
+             let handle: &bun_sys::Dir = match &maybe_handle {
+                 Some(lent) => bun_sys::Dir::borrow(lent),
++                // `readdir` lists an embedded directory without its handle
++                None if embedded_filesystem(dir).is_some() => bun_sys::Dir::borrow(&Fd::INVALID),
+                 None => match self.open_dir(dir) {
+                     Ok(fd) => opened.insert(bun_sys::Dir::from_fd(fd)),
+                     Err(err) => return self.read_directory_error(dir, err),
+@@ -1660,8 +1716,22 @@ pub mod cache {
+     }
+ 
+     impl Fs {
++        /// A file inside the running executable, which lives as long as it does.
++        fn embedded_file(path: &[u8]) -> crate::CrateResult<Option<&'static [u8]>> {
++            fs_mod::embedded_filesystem(path)
++                .map(|files| {
++                    files
++                        .read(path)
++                        .ok_or(crate::Error::Sys(bun_errno::SystemErrno::ENOENT))
++                })
++                .transpose()
++        }
++
+         /// For a caller with no use for the descriptor.
+         pub fn read_file_and_close(path: &[u8], dirname_fd: Fd) -> crate::CrateResult<Vec<u8>> {
++            if let Some(bytes) = Self::embedded_file(path)? {
++                return Ok(bytes.to_vec());
++            }
+             Ok(Self::read_file(path, dirname_fd, None, read_file_contents)?.contents)
+         }
+ 
+@@ -1672,6 +1742,20 @@ pub mod cache {
+             arena: &'a bun_alloc::Arena,
+             byte_order_mark: ByteOrderMark,
+         ) -> crate::CrateResult<Entry<&'a [u8]>> {
++            if let Some(bytes) = Self::embedded_file(path)? {
++                let contents = match bun_core::strings::BOM::detect(bytes)
++                    .filter(|_| byte_order_mark == ByteOrderMark::Converted)
++                {
++                    Some(bom) => {
++                        let converted = bom.remove_and_convert_to_utf8_and_free(bytes.to_vec());
++                        let dst = arena.alloc_slice_fill_copy::<u8>(converted.len() + 1, 0);
++                        dst[..converted.len()].copy_from_slice(&converted);
++                        &dst[..converted.len()]
++                    }
++                    None => bytes,
++                };
++                return Ok(Entry { contents, file: None });
++            }
+             Self::read_file(path, dirname_fd, file_handle, |file| {
+                 read_file_contents_in_arena(file, arena, byte_order_mark)
+             })
+diff --git a/src/resolver/options.rs b/src/resolver/options.rs
+index acbeb48785..1e4118f692 100644
+--- a/src/resolver/options.rs
++++ b/src/resolver/options.rs
+@@ -54,6 +54,36 @@ pub struct Conditions {
+     pub style: crate::package_json::ConditionsMap,
+ }
+ 
++impl Conditions {
++    pub(crate) fn for_kind(&self, kind: bun_ast::ImportKind) -> &crate::package_json::ConditionsMap {
++        match kind {
++            bun_ast::ImportKind::Require | bun_ast::ImportKind::RequireResolve => &self.require,
++            bun_ast::ImportKind::At | bun_ast::ImportKind::AtConditional => &self.style,
++            _ => &self.import,
++        }
++    }
++}
++
++pub struct ResolutionSettings {
++    pub conditions: Conditions,
++    pub extension_order: ExtensionOrder,
++    pub main_field_extension_order: Box<[Box<[u8]>]>,
++    pub main_fields: Box<[Box<[u8]>]>,
++    pub main_fields_is_default: bool,
++    pub browser_map: bool,
++    pub package_rules: Option<PackageResolutionRules>,
++}
++
++pub struct PackageResolutionRules {
++    pub exports: bool,
++    pub extension_aliases: Vec<(Box<[u8]>, Box<[Box<[u8]>]>)>,
++    pub search_ancestors: bool,
++    pub module_roots: Box<[Box<[u8]>]>,
++    pub workspace_conditions: Option<Conditions>,
++    pub type_declarations: bool,
++    pub alias_fields: Vec<crate::package_json::AliasField>,
++}
++
+ /// `Copy` tag selecting one of the extension-order lists owned by
+ /// [`BundleOptions`]. Replaces the previous `*const [Box<[u8]>]`
+ /// self-reference (`Resolver.extension_order` pointing into
+diff --git a/src/resolver/package_json.rs b/src/resolver/package_json.rs
+index 2c1c9a00d9..c7ab65628f 100644
+--- a/src/resolver/package_json.rs
++++ b/src/resolver/package_json.rs
+@@ -42,6 +42,12 @@ use bun_glob as glob;
+ // Assume they're not going to have hundreds of main fields or browser map
+ // so use an array-backed hash table instead of bucketed
+ pub type BrowserMap = StringMap;
++
++#[derive(Clone, Copy, PartialEq, Eq)]
++pub enum AliasField {
++    Browser,
++    ReactNative,
++}
+ /// Values are owned `Box<[u8]>` so callers (CLI bunfig → bundler options)
+ /// can populate without `unsafe` lifetime-extension casts.
+ pub type MacroImportReplacementMap = StringArrayHashMap<Box<[u8]>>;
+@@ -51,8 +57,6 @@ pub type MacroMap = StringArrayHashMap<MacroImportReplacementMap>;
+ // borrow kept alive by `PackageJSON::source_contents` (the owning field).
+ type ScriptsMap = StringArrayHashMap<&'static [u8]>;
+ 
+-type MainFieldMap = StringMap;
+-
+ #[derive(Default)]
+ pub struct DependencyMap {
+     pub map: DependencyHashMap,
+@@ -90,7 +94,7 @@ pub struct PackageJSON {
+     /// (This owner field keeps that erased borrow, and the map values above, alive.)
+     pub(crate) source_contents: Box<[u8]>,
+     pub(crate) json_tape: Option<Box<js_ast::E::JsonTape<'static>>>,
+-    pub(crate) main_fields: MainFieldMap,
++    pub(crate) root_rows: core::ops::Range<u32>,
+     pub module_type: ModuleType,
+     pub version: Box<[u8]>,
+ 
+@@ -133,6 +137,7 @@ pub struct PackageJSON {
+     //   should match and the query "./ext" should ALSO match.
+     //
+     pub(crate) browser_map: BrowserMap,
++    pub(crate) react_native_map: BrowserMap,
+ 
+     pub(crate) exports: Option<ExportsMap>,
+     pub(crate) imports: Option<ExportsMap>,
+@@ -150,7 +155,7 @@ impl Default for PackageJSON {
+             source: bun_ast::Source::default(),
+             source_contents: Box::default(),
+             json_tape: None,
+-            main_fields: MainFieldMap::default(),
++            root_rows: Default::default(),
+             module_type: ModuleType::default(),
+             version: Box::default(),
+             scripts: None,
+@@ -160,6 +165,7 @@ impl Default for PackageJSON {
+             installed_dependency_rows: Default::default(),
+             side_effects: SideEffects::default(),
+             browser_map: BrowserMap::default(),
++            react_native_map: BrowserMap::default(),
+             exports: None,
+             imports: None,
+         }
+@@ -184,6 +190,13 @@ const INSTALLED_DEPENDENCY_GROUPS: [DependencyGroup; 2] =
+     [DependencyGroup::DEPENDENCIES, DependencyGroup::OPTIONAL];
+ 
+ impl PackageJSON {
++    pub(crate) fn alias_map(&self, field: AliasField) -> &BrowserMap {
++        match field {
++            AliasField::Browser => &self.browser_map,
++            AliasField::ReactNative => &self.react_native_map,
++        }
++    }
++
+     /// Returns true if auto-install can look up the version of an imported package in this
+     /// package.json.
+     pub(crate) fn lists_dependencies(&self) -> bool {
+@@ -195,6 +208,19 @@ impl PackageJSON {
+                 .any(|rows| !rows.is_empty())
+     }
+ 
++    pub(crate) fn main_field(&self, name: &[u8]) -> Option<std::borrow::Cow<'_, [u8]>> {
++        // the cache serves resolvers with different main field lists
++        let tape = self.json_tape.as_deref()?;
++        let value = tape
++            .properties(self.root_rows.clone())
++            .iter()
++            .find(|row| row.key.slice() == name)?
++            .value
++            .as_str()
++            .filter(|value| !value.is_empty())?;
++        Some(converted_spelling(value, from_portable_rooted))
++    }
++
+     /// The versions that a package in node_modules declares for `name`, highest precedence first.
+     pub(crate) fn installed_dependency_versions<'a>(
+         &'a self,
+@@ -459,12 +485,12 @@ impl PackageJSON {
+         };
+         let json: js_ast::Expr = parsed_json.root;
+ 
+-        if !json.is_object() {
++        let js_ast::ExprData::EObjectJSON(object) = &json.data else {
+             // Invalid package.json in node_modules is noisy.
+             // Let's just ignore it.
+             // (allocator.free dropped — entry.contents owned by `entry`)
+             return None;
+-        }
++        };
+ 
+         let mut package_json = PackageJSON {
+             name: Box::default(),
+@@ -477,7 +503,8 @@ impl PackageJSON {
+             json_tape: None,
+             module_type: ModuleType::Unknown,
+             browser_map: BrowserMap::default(),
+-            main_fields: MainFieldMap::default(),
++            react_native_map: BrowserMap::default(),
++            root_rows: object.get().rows(),
+             scripts: None,
+             config: None,
+             package_manager_package_id: INVALID_PACKAGE_ID,
+@@ -546,22 +573,6 @@ impl PackageJSON {
+             }
+         }
+ 
+-        // Read the "main" fields
+-        for main in r.opts.main_fields.iter() {
+-            if let Some(main_json) = json.as_property(main) {
+-                let expr: &js_ast::Expr = &main_json.expr;
+-
+-                if let Some(str) = expr.as_utf8_string_literal() {
+-                    if !str.is_empty() {
+-                        package_json
+-                            .main_fields
+-                            .put(main, converted_spelling(str, from_portable_rooted).into())
+-                            .expect("unreachable");
+-                    }
+-                }
+-            }
+-        }
+-
+         // Read the "browser" property
+         // Since we cache parsed package.json in-memory, we have to read the "browser" field
+         // including when `target` is not `browser` since the developer may later
+@@ -578,8 +589,13 @@ impl PackageJSON {
+             //     "./dist/index.node.esm.js": "./dist/index.browser.esm.js"
+             //   },
+             //
+-            if let Some(browser_prop) = json.as_property(b"browser") {
+-                if let js_ast::ExprData::EObjectJSON(obj) = &browser_prop.expr.data {
++            for (field, map) in [
++                (b"browser".as_slice(), &mut package_json.browser_map),
++                (b"react-native".as_slice(), &mut package_json.react_native_map),
++            ] {
++                if let Some(property) = json.as_property(field)
++                    && let js_ast::ExprData::EObjectJSON(obj) = &property.expr.data
++                {
+                     // The value is an object
+ 
+                     // Remap all files in the browser field
+@@ -602,21 +618,15 @@ impl PackageJSON {
+                         match &prop.value {
+                             js_ast::E::JsonValue::String(str) => {
+                                 // If this is a string, it's a replacement package
+-                                package_json
+-                                    .browser_map
+-                                    .put(
+-                                        key,
+-                                        converted_spelling(str.slice(), from_portable_specifier)
+-                                            .into(),
+-                                    )
+-                                    .expect("unreachable");
++                                map.put(
++                                    key,
++                                    converted_spelling(str.slice(), from_portable_specifier).into(),
++                                )
++                                .expect("unreachable");
+                             }
+                             js_ast::E::JsonValue::Boolean(boolean) => {
+                                 if !*boolean {
+-                                    package_json
+-                                        .browser_map
+-                                        .put(key, Box::default())
+-                                        .expect("unreachable");
++                                    map.put(key, Box::default()).expect("unreachable");
+                                 }
+                             }
+                             _ => {
+@@ -627,10 +637,13 @@ impl PackageJSON {
+                                         prop.key_loc,
+                                     )
+                                     .unwrap_or(prop.key_loc);
+-                                    r_log.add_warning(
++                                    r_log.add_warning_fmt(
+                                         Some(json_source),
+                                         value_loc,
+-                                        b"Each \"browser\" mapping must be a string or boolean",
++                                        format_args!(
++                                            "Each {:?} mapping must be a string or boolean",
++                                            bstr::BStr::new(field),
++                                        ),
+                                     );
+                                 }
+                             }
+diff --git a/src/resolver/package_names.rs b/src/resolver/package_names.rs
+index a1872d9fda..ac7c780795 100644
+--- a/src/resolver/package_names.rs
++++ b/src/resolver/package_names.rs
+@@ -710,7 +710,12 @@ impl Resolver<'_> {
+             let names_main_file = this
+                 .read_dir_info_ignore_error(place.source_path)
+                 .and_then(|directory| directory.package_json)
+-                .is_some_and(|manifest| manifest.main_fields.count() > 0);
++                .is_some_and(|manifest| {
++                    this.opts
++                        .main_fields
++                        .iter()
++                        .any(|key| manifest.main_field(key).is_some())
++                });
+             if !names_main_file {
+                 continue;
+             }
+diff --git a/src/resolver/resolver.rs b/src/resolver/resolver.rs
+index 8a2b636f60..81586bb431 100644
+--- a/src/resolver/resolver.rs
++++ b/src/resolver/resolver.rs
+@@ -373,6 +373,7 @@ pub struct Resolver<'a> {
+     /// Read the "browser" field in package.json files?
+     /// For Bun's runtime, we don't.
+     pub(crate) care_about_browser_field: bool,
++    pub(crate) package_resolution_rules: Option<options::PackageResolutionRules>,
+ 
+     pub debug_logs: Option<DebugLogs>,
+     pub elapsed: u64, // tracing
+@@ -523,6 +524,7 @@ impl<'a> Resolver<'a> {
+             mutex: from.mutex,
+             dir_cache: from.dir_cache,
+             prefer_module_field: from.prefer_module_field,
++            package_resolution_rules: None,
+             // Transient per-resolve scratch (only set for `require(..., {paths})`);
+             // never carried across worker init.
+             custom_dir_paths: None,
+@@ -797,6 +799,7 @@ impl<'a> Resolver<'a> {
+             log,
+             extension_order: options::ExtOrder::DefaultDefault,
+             care_about_browser_field,
++            package_resolution_rules: None,
+             care_about_bin_folder: false,
+             care_about_scripts: false,
+             debug_logs: None,
+@@ -1448,10 +1451,13 @@ impl<'a> Resolver<'a> {
+         let source_dir_with_drive;
+         let importer_directory: Vec<u8>;
+         let mut looks_beside_source = false;
++        let mut looks_from_embedded_assets = false;
+         let source_dir_normalized: &[u8] = 'brk: {
+             if let Some(graph) = this.standalone_module_graph {
+                 let specifier_is_embedded_path =
+                     ::bun_options_types::standalone_path::is_bun_standalone_file_path(import_path);
++                let importer_is_embedded =
++                    ::bun_options_types::standalone_path::is_bun_standalone_file_path(source_dir);
+                 // `require.resolve("dep", { paths: [folder] })` says where to look from, and what the importer's own folder finds is another file:
+                 // resolve_without_symlinks() asks the executable from each of the folders in its turn. A whole path is looked for from nowhere.
+                 let looks_from_given_folders = graph.compiled_program().is_some()
+@@ -1469,9 +1475,12 @@ impl<'a> Resolver<'a> {
+                         file_name, kind,
+                     ));
+                 }
+-                if specifier_is_embedded_path
+-                    || ::bun_options_types::standalone_path::is_bun_standalone_file_path(source_dir)
++                if graph.compiled_program().is_none()
++                    && (specifier_is_embedded_path || importer_is_embedded)
+                 {
++                    looks_from_embedded_assets =
++                        importer_is_embedded && !specifier_is_embedded_path;
++                } else if specifier_is_embedded_path || importer_is_embedded {
+                     if specifier_is_embedded_path
+                         || this.looks_in_executable_alone(source_dir, import_path)
+                     {
+@@ -1542,9 +1551,9 @@ impl<'a> Resolver<'a> {
+         let mut tmp =
+             this.resolve_without_symlinks(source_dir_normalized, import_path, kind, global_cache);
+         // `bun build --compile` looks from the working directory. A package name has been walked up for, and what ended that walk stands.
+-        if looks_beside_source
++        if (looks_from_embedded_assets
++            || (looks_beside_source && crate::compiled_program::is_relative_specifier(import_path)))
+             && matches!(tmp, ResultUnion::NotFound)
+-            && crate::compiled_program::is_relative_specifier(import_path)
+             && this.custom_dir_paths.is_none()
+         {
+             let top_level_dir = Fs::FileSystem::get().top_level_dir();
+@@ -1680,6 +1689,52 @@ impl<'a> Resolver<'a> {
+         }
+     }
+ 
++    pub fn resolve_configured(
++        &mut self,
++        source_dir: &[u8],
++        import_path: &[u8],
++        kind: ast::ImportKind,
++        settings: &mut options::ResolutionSettings,
++    ) -> crate::CrateResult<Option<Box<[u8]>>> {
++        self.swap_resolution_settings(settings);
++        let result = self.resolve(source_dir, import_path, kind).map(|result| {
++            let path = &result.path_pair.primary;
++            (!path.is_disabled).then(|| Box::from(path.text()))
++        });
++        self.swap_resolution_settings(settings);
++        result
++    }
++
++    fn swap_resolution_settings(&mut self, settings: &mut options::ResolutionSettings) {
++        use core::mem::swap;
++        swap(&mut self.opts.conditions, &mut settings.conditions);
++        swap(&mut self.opts.extension_order, &mut settings.extension_order);
++        swap(
++            &mut self.opts.main_field_extension_order,
++            &mut settings.main_field_extension_order,
++        );
++        swap(&mut self.opts.main_fields, &mut settings.main_fields);
++        swap(&mut self.opts.main_fields_is_default, &mut settings.main_fields_is_default);
++        swap(&mut self.care_about_browser_field, &mut settings.browser_map);
++        swap(&mut self.package_resolution_rules, &mut settings.package_rules);
++    }
++
++    fn package_conditions<'r>(
++        defaults: &'r options::Conditions,
++        rules: Option<&'r options::PackageResolutionRules>,
++        directory: DirInfoRef,
++    ) -> &'r options::Conditions {
++        let path = if directory.abs_real_path.is_empty() {
++            directory.abs_path
++        } else {
++            directory.abs_real_path
++        };
++        rules
++            .and_then(|rules| rules.workspace_conditions.as_ref())
++            .filter(|_| !strings::path_contains_node_modules_folder(path))
++            .unwrap_or(defaults)
++    }
++
+     /// Runs a resolution but also checking if a Bun Bake framework has an
+     /// override. This is used in one place in the bundler.
+     pub fn resolve_with_framework<'r>(
+@@ -2082,8 +2137,7 @@ impl<'a> Resolver<'a> {
+                 // spellings the polyfill table below does.
+                 let browser_map_overrides_builtin = self.care_about_browser_field
+                     && matches!(self.dir_info_cached(source_dir), Ok(Some(info))
+-                    if info
+-                        .get_enclosing_browser_scope()
++                    if self.remapping_scope(info)
+                         .is_some_and(|scope| {
+                             self.check_browser_map::<{ BrowserMapPathKind::PackagePath }>(
+                                 &scope,
+@@ -2285,7 +2339,7 @@ impl<'a> Resolver<'a> {
+             // ".." segments can reach the filesystem root, which has no parent.
+             let dirname = bun_paths::dirname(abs_path).unwrap_or(abs_path);
+             if let Ok(Some(import_dir_info_outer)) = self.dir_info_cached(dirname) {
+-                if let Some(import_dir_info) = import_dir_info_outer.get_enclosing_browser_scope() {
++                if let Some(import_dir_info) = self.remapping_scope(import_dir_info_outer) {
+                     let pkg = import_dir_info.package_json.unwrap();
+                     if let Some(remap) = self
+                         .check_browser_map::<{ BrowserMapPathKind::AbsolutePath }>(
+@@ -2427,7 +2481,7 @@ impl<'a> Resolver<'a> {
+         let mut written_in = WrittenIn::Code;
+         if self.care_about_browser_field {
+             // Support remapping one package path to another via the "browser" field
+-            if let Some(browser_scope) = source_dir_info.get_enclosing_browser_scope() {
++            if let Some(browser_scope) = self.remapping_scope(source_dir_info) {
+                 if let Some(package_json) = browser_scope.package_json {
+                     if let Some(remapped) = self
+                         .check_browser_map::<{ BrowserMapPathKind::PackagePath }>(
+@@ -2533,7 +2587,7 @@ impl<'a> Resolver<'a> {
+                             _ => return ResultUnion::Success(result),
+                         },
+                     };
+-                    if let Some(browser_scope) = base_dir_info.get_enclosing_browser_scope() {
++                    if let Some(browser_scope) = self.remapping_scope(base_dir_info) {
+                         if let Some(remap) = self
+                             .check_browser_map::<{ BrowserMapPathKind::AbsolutePath }>(
+                                 &browser_scope,
+@@ -2669,6 +2723,48 @@ impl<'a> Resolver<'a> {
+         a || b
+     }
+ 
++    pub fn refresh_dependency_directories<'path>(
++        &mut self,
++        source_dir: &[u8],
++        specifier: &[u8],
++        module_roots: impl Iterator<Item = &'path [u8]>,
++    ) -> bool {
++        if !bun_paths::is_package_path(specifier) || specifier.starts_with(b"#") {
++            return false;
++        }
++        let Some(package) = crate::package_json::Package::parse_name(specifier) else {
++            return false;
++        };
++        let mut buf = AbsPath::new();
++        let mut refreshed = false;
++        let mut refresh_at = |base: &[u8], node_modules: &[u8]| {
++            if let Some(path) = abs_path_in(&mut buf, &[base, node_modules]) {
++                refreshed |= self.bust_dir_cache(path.as_bytes());
++            }
++            for name in [package, specifier] {
++                if let Some(path) = abs_path_in(&mut buf, &[base, node_modules, name]) {
++                    refreshed |= self.bust_dir_cache_and_parent(path.as_bytes());
++                }
++                if package == specifier {
++                    break;
++                }
++            }
++        };
++        let mut directory = source_dir;
++        loop {
++            refresh_at(directory, b"node_modules");
++            let Some(parent) = bun_paths::dirname(directory).filter(|parent| *parent != directory)
++            else {
++                break;
++            };
++            directory = parent;
++        }
++        for root in module_roots {
++            refresh_at(root, b"");
++        }
++        refreshed
++    }
++
+     pub(crate) fn load_node_modules(
+         &mut self,
+         import_path: &[u8],
+@@ -2725,6 +2821,7 @@ impl<'a> Resolver<'a> {
+         }
+ 
+         let mut is_self_reference = false;
++        let use_exports = this.package_resolution_rules.as_ref().is_none_or(|rules| rules.exports);
+ 
+         // Find the parent directory with the "package.json" file
+         let mut dir_info_package_json: Option<DirInfoRef> = Some(dir_info);
+@@ -2755,7 +2852,10 @@ impl<'a> Resolver<'a> {
+             // https://nodejs.org/api/packages.html#packages_self_referencing_a_package_using_its_name
+             let package_name = crate::package_json::Package::parse_name(import_path);
+             if let Some(_package_name) = package_name {
+-                if _package_name == package_json.name.as_ref() && package_json.exports.is_some() {
++                if use_exports
++                    && _package_name == package_json.name.as_ref()
++                    && package_json.exports.is_some()
++                {
+                     if let Some(debug) = this.debug_logs.as_mut() {
+                         debug.add_note_fmt(format_args!(
+                             "\"{}\" is a self-reference",
+@@ -2778,20 +2878,41 @@ impl<'a> Resolver<'a> {
+         // Then check for the package in any enclosing "node_modules" directories
+         // or in the package root directory if it's a self-reference
+         if use_node_module_resolver {
++            let mut ancestor = Some(dir_info);
++            let mut extra_roots = bun_ptr::RawSlice::new(&[]);
++            if let Some(rules) = this.package_resolution_rules.as_ref() {
++                if !rules.search_ancestors && !is_self_reference {
++                    ancestor = None;
++                }
++                extra_roots = bun_ptr::RawSlice::new(rules.module_roots.as_ref());
++            }
++            let mut extra_roots = extra_roots.iter();
+             loop {
++                let extra_root = if let Some(current) = ancestor {
++                    dir_info = current;
++                    ancestor = current.get_parent();
++                    None
++                } else if let Some(root) = extra_roots.next() {
++                    Some(root.as_ref())
++                } else {
++                    break;
++                };
++                let at_self = is_self_reference && extra_root.is_none();
++                let module_root = extra_root.unwrap_or(dir_info.abs_path);
++                let modules_dir = if extra_root.is_none() { b"node_modules".as_slice() } else { b"" };
+                 // Skip directories that are themselves called "node_modules", since we
+                 // don't ever want to search for "node_modules/node_modules"
+                 'node_modules: {
+-                    if !(dir_info.has_node_modules() || is_self_reference) {
++                    if !(dir_info.has_node_modules() || at_self || extra_root.is_some()) {
+                         break 'node_modules;
+                     }
+                     any_node_modules_folder = true;
+-                    let abs_path: &[u8] = if is_self_reference {
++                    let abs_path: &[u8] = if at_self {
+                         dir_info.abs_path
+                     } else {
+                         match abs_path_in(
+                             bufs!(node_modules_check),
+-                            &[dir_info.abs_path, b"node_modules", as_path],
++                            &[module_root, modules_dir, as_path],
+                         ) {
+                             Some(p) => p,
+                             None => break 'node_modules,
+@@ -2809,10 +2930,10 @@ impl<'a> Resolver<'a> {
+ 
+                     if let Some(ref esm) = esm_ {
+                         // This join can fail even though `abs_path` fit, because `<name>/..` normalizes to a shorter path.
+-                        let abs_package_path: Option<&[u8]> = if is_self_reference {
++                        let abs_package_path: Option<&[u8]> = if at_self {
+                             Some(dir_info.abs_path)
+                         } else {
+-                            let parts = [dir_info.abs_path, b"node_modules".as_slice(), esm.name];
++                            let parts = [module_root, modules_dir, esm.name];
+                             abs_path_in(bufs!(esm_absolute_package_path), &parts)
+                                 .map(|path| path.as_bytes())
+                         };
+@@ -2828,7 +2949,7 @@ impl<'a> Resolver<'a> {
+                             };
+ 
+                             if let Some(package_json) = pkg_dir_info.package_json {
+-                                if let Some(exports_map) = package_json.exports.as_ref() {
++                                if use_exports && let Some(exports_map) = package_json.exports.as_ref() {
+                                     // The condition set is determined by the kind of import
+                                     // NOTE: keeping a single
+                                     // `ESModule` (which holds `&mut self.debug_logs`) alive across a
+@@ -2843,17 +2964,12 @@ impl<'a> Resolver<'a> {
+                                     // directory path accidentally being interpreted as URL escapes.
+                                     {
+                                         let esm_resolution = ESModule {
+-                                            conditions: match kind {
+-                                                ast::ImportKind::Require
+-                                                | ast::ImportKind::RequireResolve => {
+-                                                    &this.opts.conditions.require
+-                                                }
+-                                                ast::ImportKind::At
+-                                                | ast::ImportKind::AtConditional => {
+-                                                    &this.opts.conditions.style
+-                                                }
+-                                                _ => &this.opts.conditions.import,
+-                                            },
++                                            conditions: Self::package_conditions(
++                                                &this.opts.conditions,
++                                                this.package_resolution_rules.as_ref(),
++                                                pkg_dir_info,
++                                            )
++                                            .for_kind(kind),
+                                             debug_logs: this.debug_logs.as_mut(),
+                                             stack_check: StackCheck::init(),
+                                         }
+@@ -2895,17 +3011,12 @@ impl<'a> Resolver<'a> {
+                                     let extname = bun_paths::extension(esm.subpath);
+                                     if extname == b".js" && esm.subpath.len() > 3 {
+                                         let esm_resolution = ESModule {
+-                                            conditions: match kind {
+-                                                ast::ImportKind::Require
+-                                                | ast::ImportKind::RequireResolve => {
+-                                                    &this.opts.conditions.require
+-                                                }
+-                                                ast::ImportKind::At
+-                                                | ast::ImportKind::AtConditional => {
+-                                                    &this.opts.conditions.style
+-                                                }
+-                                                _ => &this.opts.conditions.import,
+-                                            },
++                                            conditions: Self::package_conditions(
++                                                &this.opts.conditions,
++                                                this.package_resolution_rules.as_ref(),
++                                                pkg_dir_info,
++                                            )
++                                            .for_kind(kind),
+                                             debug_logs: this.debug_logs.as_mut(),
+                                             stack_check: StackCheck::init(),
+                                         }
+@@ -2972,10 +3083,6 @@ impl<'a> Resolver<'a> {
+                     }
+                 }
+ 
+-                match dir_info.get_parent() {
+-                    Some(p) => dir_info = p,
+-                    None => break,
+-                }
+             }
+ 
+             // The walk ended at a package in the global cache, which has no parent directory info.
+@@ -2993,7 +3100,7 @@ impl<'a> Resolver<'a> {
+             .env_loader()
+             .and_then(|env| env.get(b"NODE_PATH"))
+             .unwrap_or(b"");
+-        if !node_path.is_empty() {
++        if this.package_resolution_rules.is_none() && !node_path.is_empty() {
+             let delim = if cfg!(windows) { b';' } else { b':' };
+             for path in node_path.split(|&b| b == delim).filter(|s| !s.is_empty()) {
+                 let cwd = bun_core::top_level_dir();
+@@ -3565,7 +3672,8 @@ impl<'a> Resolver<'a> {
+                     .add_entry_with_store(
+                         // SAFETY: see block-wide note above.
+                         in_place.map(|existing| unsafe { &mut (*existing).data }),
+-                        &_value,
++                        _value.name.slice_u8(),
++                        _value.kind,
+                         &mut filename_store,
+                     )
+                     .expect("unreachable");
+@@ -4322,6 +4430,7 @@ impl<'a> Resolver<'a> {
+             hash: 0,
+             status: allocators::ItemStatus::NotFound,
+         };
++        let embedded = Fs::embedded_filesystem(input_path);
+ 
+         // NOTE: hold RealFS as a raw `*mut` so the entries-mutex/close-dirs
+         // scopeguards can capture it by Copy without keeping a `self.rfs_ptr()`
+@@ -4341,7 +4450,12 @@ impl<'a> Resolver<'a> {
+         // SAFETY: `rfs` points at process-global storage; outlives this guard.
+         let _entries_unlock = rfs!().entries_mutex.lock_guard();
+ 
+-        for top in bun_paths::ancestors(&path[..input_path_len]).skip(1) {
++        // an embedded tree ends at its mount
++        let mount_len = embedded.map_or(0, |files| files.mount().len());
++        for top in bun_paths::ancestors(&path[..input_path_len])
++            .skip(1)
++            .take_while(|top| top.len() >= mount_len)
++        {
+             let result = self.dir_cache_mut().get_or_put(top)?;
+ 
+             if result.status != allocators::ItemStatus::Unknown {
+@@ -4431,7 +4545,9 @@ impl<'a> Resolver<'a> {
+             let queue_top_safe_path = queue_top.safe_path;
+             queue_slice_len -= 1;
+ 
+-            let open_dir: FD = if queue_top.fd.is_valid() {
++            let open_dir: FD = if embedded.is_some() {
++                FD::INVALID
++            } else if queue_top.fd.is_valid() {
+                 queue_top.fd
+             } else {
+                 'open_dir: {
+@@ -4621,11 +4737,25 @@ impl<'a> Resolver<'a> {
+                 // 1→2→4→…→N hashbrown rehash cascade from an empty table. 64
+                 // covers a typical node_modules package dir; larger dirs
+                 // still rehash from there (cheap relative to starting at 0).
+-                new_entry.data.reserve(64);
+-
+-                // A permission-denied ancestor has no fd to enumerate; its
+-                // entry set stays empty.
+-                if open_dir.is_valid() {
++                if embedded.is_some() {
++                    let previous = in_place.map(|existing| unsafe { &mut (*existing).data });
++                    new_entry = match rfs!().readdir(
++                        previous,
++                        new_entry.dir,
++                        self.generation,
++                        bun_sys::Dir::borrow(&FD::INVALID),
++                        &mut (),
++                    ) {
++                        Ok(entry) => entry,
++                        Err(crate::Error::Sys(bun_errno::SystemErrno::ENOENT)) => {
++                            self.dir_cache_mut().mark_not_found(queue_top.result);
++                            rfs!().entries.mark_not_found(cached_dir_entry_result);
++                            return Ok(None);
++                        }
++                        Err(err) => return Err(err),
++                    };
++                } else if open_dir.is_valid() {
++                    new_entry.data.reserve(64);
+                     let mut dir_iterator = bun_sys::iterate_dir(open_dir);
+                     // NOTE: `WrappedIterator::next` returns
+                     // `Result<Option<IteratorResult>>`, so use `?`-style break-on-error.
+@@ -4642,7 +4772,8 @@ impl<'a> Resolver<'a> {
+                             .add_entry_with_store(
+                                 // SAFETY: see block-wide note above.
+                                 in_place.map(|existing| unsafe { &mut (*existing).data }),
+-                                &_value,
++                                _value.name.slice_u8(),
++                                _value.kind,
+                                 &mut filename_store,
+                             )
+                             .expect("unreachable");
+@@ -4874,6 +5005,9 @@ impl<'a> Resolver<'a> {
+     /// This looks at the tsconfig text, not the `*` expansion: `"@/*": ["./src/*"]`
+     /// must still resolve `import "@/env.d.ts"`.
+     pub(crate) fn is_type_only_tsconfig_path(&mut self, substitution: &[u8]) -> bool {
++        if self.package_resolution_rules.as_ref().is_some_and(|rules| rules.type_declarations) {
++            return false;
++        }
+         const DECLARATION_EXTS: [&[u8]; 3] = [b".d.ts", b".d.mts", b".d.cts"];
+         let Some(ext) = DECLARATION_EXTS.iter().find(|ext| {
+             substitution
+@@ -4934,12 +5068,17 @@ impl<'a> Resolver<'a> {
+         // across the subsequent `&mut self` calls would be aliased-&mut UB, so
+         // the `ESModule` is constructed as a temporary whose
+         // borrow of `self.debug_logs` ends as soon as `resolve_imports` returns.
++        let conditions = Self::package_conditions(
++            &this.opts.conditions,
++            this.package_resolution_rules.as_ref(),
++            dir_info,
++        );
+         let esm_resolution = ESModule {
+             conditions: match kind {
+                 ast::ImportKind::Require | ast::ImportKind::RequireResolve => {
+-                    &this.opts.conditions.require
++                    &conditions.require
+                 }
+-                _ => &this.opts.conditions.import,
++                _ => &conditions.import,
+             },
+             debug_logs: this.debug_logs.as_mut(),
+             stack_check: StackCheck::init(),
+@@ -4998,15 +5137,50 @@ impl<'a> Resolver<'a> {
+         )
+     }
+ 
++    fn remapping_scope(&self, directory: DirInfoRef) -> Option<DirInfoRef> {
++        use crate::package_json::AliasField;
++        let Some(rules) = &self.package_resolution_rules else {
++            return directory.get_enclosing_browser_scope();
++        };
++        if !rules.alias_fields.contains(&AliasField::ReactNative) {
++            return directory.get_enclosing_browser_scope();
++        }
++        let mut scope = Some(directory);
++        while let Some(directory) = scope {
++            if directory.package_json.is_some_and(|package| {
++                rules.alias_fields.iter().any(|field| package.alias_map(*field).count() != 0)
++            }) {
++                return Some(directory);
++            }
++            scope = directory.get_parent();
++        }
++        None
++    }
++
+     pub(crate) fn check_browser_map<const KIND: BrowserMapPathKind>(
+         &mut self,
+         dir_info: &DirInfo::DirInfo,
+         input_path_: &[u8],
+     ) -> Option<&'static [u8]> {
+         let package_json = dir_info.package_json?;
+-        let browser_map = &package_json.browser_map;
++        let fields = self
++            .package_resolution_rules
++            .as_ref()
++            .map(|rules| rules.alias_fields.as_slice())
++            .unwrap_or(&[crate::package_json::AliasField::Browser]);
++        let fields = bun_ptr::RawSlice::new(fields);
++        fields.iter().find_map(|field| {
++            self.check_alias_map::<KIND>(dir_info, input_path_, package_json.alias_map(*field))
++        })
++    }
+ 
+-        if browser_map.count() == 0 {
++    fn check_alias_map<const KIND: BrowserMapPathKind>(
++        &mut self,
++        dir_info: &DirInfo::DirInfo,
++        input_path_: &[u8],
++        map: &'static crate::package_json::BrowserMap,
++    ) -> Option<&'static [u8]> {
++        if map.count() == 0 {
+             return None;
+         }
+ 
+@@ -5044,7 +5218,7 @@ impl<'a> Resolver<'a> {
+             cleaned,
+             input_path,
+             extension_order: self.opts.ext_order_slice(self.extension_order),
+-            map: &package_json.browser_map,
++            map,
+         };
+ 
+         if checker.check_path(input_path) {
+@@ -5115,7 +5289,7 @@ impl<'a> Resolver<'a> {
+ 
+         if this.care_about_browser_field {
+             // Potentially remap using the "browser" field
+-            if let Some(browser_scope) = dir_info.get_enclosing_browser_scope() {
++            if let Some(browser_scope) = this.remapping_scope(dir_info) {
+                 if let Some(browser_json) = browser_scope.package_json {
+                     if let Some(remap) = this
+                         .check_browser_map::<{ BrowserMapPathKind::AbsolutePath }>(
+@@ -5351,7 +5525,7 @@ impl<'a> Resolver<'a> {
+         }
+ 
+         if self.care_about_browser_field {
+-            if let Some(browser_scope) = dir_info.get_enclosing_browser_scope() {
++            if let Some(browser_scope) = self.remapping_scope(dir_info) {
+                 const FIELD_REL_PATH: &[u8] = b"index";
+ 
+                 if let Some(browser_json) = browser_scope.package_json {
+@@ -5505,8 +5679,7 @@ impl<'a> Resolver<'a> {
+         // Try using the main field(s) from "package.json"
+         if let Some(pkg_json) = dir_info.package_json {
+             package_json = Some(pkg_json);
+-            if pkg_json.main_fields.count() > 0 {
+-                let main_field_values = &pkg_json.main_fields;
++            if !this.opts.main_fields.is_empty() {
+                 // BACKREF: `RawSlice` detaches the `&self.opts.main_fields`
+                 // borrow so the loop body can take `&mut self`. Backing
+                 // `Box<[Box<[u8]>]>` heap buffer is owned by `self.opts` and
+@@ -5527,7 +5700,7 @@ impl<'a> Resolver<'a> {
+ 
+                 for key in main_field_keys.iter() {
+                     let key: &[u8] = key;
+-                    let field_rel_path = match main_field_values.get(key) {
++                    let field_rel_path = match pkg_json.main_field(key) {
+                         Some(v) => v,
+                         None => {
+                             if let Some(debug) = this.debug_logs.as_mut() {
+@@ -5544,7 +5717,7 @@ impl<'a> Resolver<'a> {
+                         .load_from_main_field(
+                             path,
+                             dir_info,
+-                            field_rel_path,
++                            &field_rel_path,
+                             key,
+                             if key == b"main" {
+                                 mf_ext_order
+@@ -5570,34 +5743,28 @@ impl<'a> Resolver<'a> {
+                     // ESM file and hands back `{ default }` instead of the CJS export.
+                     if auto_main && (key == b"module" || key == b"jsnext:main") {
+                         let mut auto_main_result = MatchResult::default();
+-                        let mut auto_main_found = false;
+-
+-                        if let Some(main_rel_path) = main_field_values.get(b"main".as_slice()) {
+-                            if !main_rel_path.is_empty() {
+-                                auto_main_found = this
+-                                    .load_from_main_field(
+-                                        path,
+-                                        dir_info,
+-                                        main_rel_path,
+-                                        b"main",
+-                                        mf_ext_order,
+-                                        &mut auto_main_result,
+-                                    )
+-                                    .is_success();
+-                            }
++                        let auto_main_found = if let Some(main_rel_path) = pkg_json.main_field(b"main") {
++                            this.load_from_main_field(
++                                path,
++                                dir_info,
++                                &main_rel_path,
++                                b"main",
++                                mf_ext_order,
++                                &mut auto_main_result,
++                            )
++                            .is_success()
+                         } else {
+                             // Some packages have a "module" field without a "main" field but
+                             // still have an implicit "index.js" file. In that case, treat that
+                             // as the value for "main".
+-                            auto_main_found = this
+-                                .load_as_index_with_browser_remapping(
+-                                    dir_info,
+-                                    path,
+-                                    mf_ext_order,
+-                                    &mut auto_main_result,
+-                                )
+-                                .is_success();
+-                        }
++                            this.load_as_index_with_browser_remapping(
++                                dir_info,
++                                path,
++                                mf_ext_order,
++                                &mut auto_main_result,
++                            )
++                            .is_success()
++                        };
+ 
+                         if auto_main_found {
+                             // If both the "main" and "module" fields exist, use "main" if the
+@@ -5725,6 +5892,25 @@ impl<'a> Resolver<'a> {
+         // The name of a share is not an entry of the share.
+         let base = bun_paths::components(path).next_back().unwrap_or_default();
+ 
++        let ext = bun_paths::extension(base);
++        if let Some(aliases) = this.package_resolution_rules.as_ref().and_then(|rules| {
++            rules.extension_aliases.iter().find(|(suffix, _)| suffix.as_ref() == ext)
++        }) {
++            let replacements = bun_ptr::RawSlice::new(aliases.1.as_ref());
++            let stem = &path[..path.len() - ext.len()];
++            let candidate = bufs!(load_as_file);
++            if candidate.set(stem).is_err() {
++                return None;
++            }
++            let base_start = path.len() - base.len();
++            for extension in replacements.iter() {
++                if let Some(result) = this.load_extension(candidate, base_start, extension, dir_entry) {
++                    return Some(result);
++                }
++            }
++            return None;
++        }
++
+         // Try the plain path without any extensions
+         if let Some(debug) = this.debug_logs.as_mut() {
+             debug.add_note_fmt(format_args!(
+@@ -5804,7 +5990,9 @@ impl<'a> Resolver<'a> {
+         }
+ 
+         // TypeScript-specific behavior: try rewriting ".js" to ".ts".
+-        if let Some(last_dot) = strings::last_index_of_char(base, b'.') {
++        if this.package_resolution_rules.is_none()
++            && let Some(last_dot) = strings::last_index_of_char(base, b'.')
++        {
+             let ext = &base[last_dot..base.len()];
+             let exts = rewritten_file_extensions(ext, || {
+                 strings::path_contains_node_modules_folder(path)
+diff --git a/src/runtime/api/BunObject.bind.ts b/src/runtime/api/BunObject.bind.ts
+index d706d0a6ec..5245fdcc95 100644
+--- a/src/runtime/api/BunObject.bind.ts
++++ b/src/runtime/api/BunObject.bind.ts
+@@ -154,7 +154,34 @@ const resolveSignature = {
+   throws: true,
+ } as const;
+ export const resolve = b.fn({ ...resolveSignature, returns: b.any, rejects: true });
+-export const resolveSync = b.fn({ ...resolveSignature, returns: b.string });
++const pathList = b.array(b.string.utf8.owned);
++export const ExtensionAlias = b.dictionary({
++  suffix: b.string.utf8.owned,
++  replacements: pathList,
++});
++export const ResolveAlias = b.dictionary({
++  name: b.string.utf8.owned,
++  target: b.string.utf8.owned,
++});
++export const ResolveOptions = b.dictionary({
++  esm: b.bool.default(true),
++  conditionNames: pathList,
++  extensions: pathList,
++  mainFields: pathList,
++  aliasFields: pathList,
++  exports: b.bool.default(true),
++  extensionAliases: b.array(ExtensionAlias).optional,
++  moduleRoots: pathList.optional,
++  aliases: b.array(ResolveAlias).optional,
++  workspaceSource: b.bool.default(false),
++  typeDeclarations: b.bool.default(false),
++});
++export const ResolveSyncMode = b.union({ esm: b.bool, options: ResolveOptions });
++export const resolveSync = b.fn({
++  ...resolveSignature,
++  args: { ...resolveSignature.args, esm: ResolveSyncMode.optional },
++  returns: b.string,
++});
+ 
+ export const serve = b.fn({ args: { options: b.any }, returns: b.any, capability: "js", throws: true });
+ 
+diff --git a/src/runtime/api/BunObject.rs b/src/runtime/api/BunObject.rs
+index 2afa2ff5dd..d3698072e1 100644
+--- a/src/runtime/api/BunObject.rs
++++ b/src/runtime/api/BunObject.rs
+@@ -66,7 +66,7 @@ use bun_jsc::{
+ use crate::cli::open::Editor;
+ use crate::node::node_zlib_binding::{OutputScratch, QUICK_OUTPUT_LEN, SpareCodecMemory};
+ use bun_core::{EncodedSlice, String as BunString, StringView, strings};
+-use bun_jsc::virtual_machine::{ResolveMode, VirtualMachine};
++use bun_jsc::virtual_machine::{ResolveMode, VirtualMachine, normalize_specifier_for_resolution};
+ use bun_paths::MAX_PATH_BYTES;
+ use bun_shell_parser::braces as Braces;
+ use bun_sys::{self as sys, Fd};
+@@ -79,7 +79,7 @@ use bun_jsc::{StringJsc as _, bun_string_jsc};
+ 
+ use crate::generated_bindgen::bun_object::{
+     BracesOptions, Bun__BunObject__inspect, Bun__BunObject__table, EditorOptions, InspectOptions,
+-    InspectOptionsOrDepth, MMapOptions, WhichOptions, ZlibCompressionOptions,
++    InspectOptionsOrDepth, MMapOptions, ResolveOptions, ResolveSyncMode, WhichOptions, ZlibCompressionOptions,
+     ZlibDecompressionOptions, ZstdCompressionOptions,
+ };
+ use bun_jsc::bindgen::{self, BufferSource, JsHeap, JsLocal, JsScope, PinnedBytes};
+@@ -822,7 +822,7 @@ pub(crate) fn resolve_sync(
+     cx: &mut JsScope<'_>,
+     module_id: Option<BunString>,
+     parent: Option<BunString>,
+-    esm: bool,
++    esm: Option<ResolveSyncMode>,
+ ) -> JsResult<BunString> {
+     let global_this = cx.global();
+     let Some(module_id) = module_id else {
+@@ -831,12 +831,165 @@ pub(crate) fn resolve_sync(
+     let Some(parent) = parent else {
+         return Err(global_this.throw_invalid_arguments(format_args!("parent must be a string")));
+     };
+-    let mode = if esm {
++    let mode = match esm {
++        Some(ResolveSyncMode::Options(options)) => {
++            return resolve_with_options(global_this, &module_id, &parent, &options);
++        }
++        Some(ResolveSyncMode::Esm(false)) => ResolveMode::Require,
++        _ => ResolveMode::EsmResolve,
++    };
++    do_resolve_with_args::<false>(global_this, &module_id, &parent, mode)
++}
++
++fn resolve_with_options(
++    global: &JSGlobalObject,
++    module_id: &BunString,
++    parent: &BunString,
++    options: &ResolveOptions,
++) -> JsResult<BunString> {
++    let mode = if options.esm {
+         ResolveMode::EsmResolve
+     } else {
+         ResolveMode::Require
+     };
+-    do_resolve_with_args::<false>(global_this, &module_id, &parent, mode)
++    use bun_resolver::options::{
++        Conditions, ExtensionOrder, ExtensionOrderGroup, PackageResolutionRules, ResolutionSettings,
++    };
++    let module_id = module_id.to_utf8();
++    let parent = parent.to_utf8();
++    let mut query_string: &[u8] = b"";
++    let requested = normalize_specifier_for_resolution(module_id.slice(), &mut query_string);
++    let rewritten = options.aliases.iter().flatten().find_map(|alias| {
++        let name = &alias.name[..];
++        let (name, exact) = name.strip_suffix(b"$").map_or((name, false), |name| (name, true));
++        let suffix = requested.strip_prefix(name)?;
++        (suffix.is_empty() || (!exact && suffix.starts_with(b"/")))
++            .then(|| [&alias.target[..], suffix].concat())
++    });
++    let specifier = rewritten.as_deref().unwrap_or(requested);
++    let mut names = bun_resolver::package_json::ConditionsMap::default();
++    for name in &options.condition_names {
++        if !options.workspace_source || &name[..] != b"source" {
++            names.insert(name, ());
++        }
++    }
++    let conditions = |names: bun_resolver::package_json::ConditionsMap| Conditions {
++        import: names.clone().expect("oom"),
++        require: names,
++        style: Default::default(),
++    };
++    let workspace_conditions = options.workspace_source.then(|| {
++        let mut source = names.clone().expect("oom");
++        source.insert(b"source", ());
++        conditions(source)
++    });
++    let extensions: Box<[Box<[u8]>]> = options
++        .extensions
++        .iter()
++        .map(|ext| Box::from(&ext[..]))
++        .collect();
++    let extension_aliases = options
++        .extension_aliases
++        .iter()
++        .flatten()
++        .map(|alias| {
++            (
++                Box::from(&alias.suffix[..]),
++                alias.replacements.iter().map(|ext| Box::from(&ext[..])).collect(),
++            )
++        })
++        .collect();
++    let module_roots = options
++        .module_roots
++        .iter()
++        .flatten()
++        .filter(|root| &root[..] != b"node_modules")
++        .map(|root| Box::from(&root[..]))
++        .collect();
++    let search_ancestors = options.module_roots.as_ref().is_none_or(|roots| {
++        roots.iter().any(|root| &root[..] == b"node_modules")
++    });
++    use bun_resolver::package_json::AliasField;
++    let mut alias_fields = Vec::with_capacity(options.alias_fields.len());
++    for field in &options.alias_fields {
++        alias_fields.push(match &field[..] {
++            b"browser" => AliasField::Browser,
++            b"react-native" => AliasField::ReactNative,
++            _ => return Err(global.throw_invalid_arguments(format_args!(
++                "invalid package alias field '{}'",
++                bstr::BStr::new(field),
++            ))),
++        });
++    }
++    let mut settings = ResolutionSettings {
++        conditions: conditions(names),
++        extension_order: ExtensionOrder {
++            default: ExtensionOrderGroup {
++                default: extensions.clone(),
++                esm: extensions.clone(),
++            },
++            node_modules: ExtensionOrderGroup {
++                default: extensions.clone(),
++                esm: extensions.clone(),
++            },
++            required_by_package: Box::default(),
++            css: Box::default(),
++        },
++        main_field_extension_order: extensions,
++        main_fields: options.main_fields.iter().map(|field| Box::from(&field[..])).collect(),
++        main_fields_is_default: false,
++        browser_map: !alias_fields.is_empty(),
++        package_rules: Some(PackageResolutionRules {
++            exports: options.exports,
++            extension_aliases,
++            search_ancestors,
++            module_roots,
++            workspace_conditions,
++            type_declarations: options.type_declarations,
++            alias_fields,
++        }),
++    };
++    let vm = global.bun_vm();
++    let mut resolve = || {
++        vm.transpiler.with_mut(|transpiler| {
++            transpiler.resolver.resolve_configured(
++                parent.slice(),
++                specifier,
++                mode.import_kind(),
++                &mut settings,
++            )
++        })
++    };
++    let mut result = resolve();
++    if matches!(result, Err(bun_resolver::Error::ModuleNotFound))
++        && bun_paths::is_absolute(parent.slice())
++        && vm.refresh_resolution_cache(
++            parent.slice(),
++            specifier,
++            mode.import_kind(),
++            options.module_roots.iter().flatten()
++                .map(|root| &root[..])
++                .filter(|root| *root != b"node_modules"),
++        )
++    {
++        result = resolve();
++    }
++    match result {
++        Ok(Some(path)) => {
++            let mut path = path.into_vec();
++            path.extend_from_slice(query_string);
++            Ok(BunString::clone_utf8(&path))
++        }
++        Ok(None) => Ok(BunString::EMPTY),
++        Err(_) => Err(global.err(
++            jsc::ErrCode::MODULE_NOT_FOUND,
++            format_args!(
++                "Can't resolve '{}' in '{}'",
++                bstr::BStr::new(module_id.slice()),
++                bstr::BStr::new(parent.slice()),
++            ),
++        ).throw()),
++    }
+ }
+ 
+ pub(crate) fn resolve(
+@@ -845,7 +998,7 @@ pub(crate) fn resolve(
+     parent: Option<BunString>,
+     esm: bool,
+ ) -> JsResult<JSValue> {
+-    let resolved = resolve_sync(cx, module_id, parent, esm)?;
++    let resolved = resolve_sync(cx, module_id, parent, Some(ResolveSyncMode::Esm(esm)))?;
+     let global_object = cx.global();
+     Ok(JSPromise::resolved_promise_value(
+         global_object,
+diff --git a/src/runtime/api/JSBundler.rs b/src/runtime/api/JSBundler.rs
+index 0e907f7439..0e85e9de99 100644
+--- a/src/runtime/api/JSBundler.rs
++++ b/src/runtime/api/JSBundler.rs
+@@ -1373,6 +1373,19 @@ pub(crate) mod js_bundler {
+                     });
+                 };
+ 
++                if bun_standalone_graph::is_bun_standalone_file_path(path.slice())
++                    && let Some(graph) = bun_standalone_graph::Graph::get_ref()
++                {
++                    let root = graph.dir_key(path.slice()).map_err(|err| {
++                        global_this.throw(format_args!(
++                            "{err:?}: failed to open root directory: {}",
++                            bstr::BStr::new(path.slice())
++                        ))
++                    })?;
++                    this.rootdir.append_slice_exact(root)?;
++                    break 'root;
++                }
++
+                 let dir = match bun_sys::open_dir_at(bun_sys::Fd::cwd(), path.slice()) {
+                     Ok(d) => bun_sys::File::from_fd(d),
+                     Err(err) => {
+diff --git a/src/runtime/api/JSTranspiler.rs b/src/runtime/api/JSTranspiler.rs
+index 5bae3a3723..1ffb509570 100644
+--- a/src/runtime/api/JSTranspiler.rs
++++ b/src/runtime/api/JSTranspiler.rs
+@@ -1073,7 +1073,26 @@ impl JSTranspiler {
+         let code_holder = code_from_js(global, code_arg)?;
+         let code = code_holder.slice();
+ 
++
++        let loader_value = loader_arg.to_js();
++        if loader_value.is_string()
++            && loader_value.to_bun_string(global)?.to_utf8().slice() == b"estree"
++        {
++            let path: &[u8] = match self.config.default_loader {
++                Loader::Ts => b"input.ts",
++                Loader::Tsx => b"input.tsx",
++                Loader::Jsx => b"input.jsx",
++                _ => b"input.js",
++            };
++            let json = bun_lint_driver::parse_estree(path, code)
++                .ok_or_else(|| global.throw(format_args!("Could not parse the source as ESTree")))?;
++            return StringView::borrow_utf8(&json).to_js_by_parse_json(global);
++        }
++
+         let loader: Option<Loader> = loader_from_js(global, loader_arg.to_js())?;
++        if loader == Some(Loader::Css) {
++            return Self::scan_css(global, code);
++        }
+ 
+         let arena = Arena::new();
+         let log = bun_ast::Log::init();
+@@ -1307,6 +1326,102 @@ fn named_imports_to_js(
+ }
+ 
+ impl JSTranspiler {
++    fn scan_css(global: &JSGlobalObject, code: &[u8]) -> JsResult<JSValue> {
++        let arena = Arena::new();
++        let mut log = bun_ast::Log::init();
++        let mut options = bun_css::ParserOptions::default(Some(&mut log));
++        options.error_recovery = true;
++        options.collect_declaration_spans = true;
++        let mut imports = Vec::new();
++        let (sheet, extra) = bun_css::StyleSheet::<bun_css::DefaultAtRule>::parse(
++            &arena,
++            code,
++            options,
++            Some(&mut imports),
++            bun_ast::Index::INVALID,
++        ).map_err(|err| global.throw(format_args!("CSS parse failed: {}", err.kind)))?;
++        let spans = extra.declaration_spans.unwrap_or_default();
++        let result = JSValue::create_empty_array(global, spans.len())?;
++        for (index, span) in spans.into_iter().enumerate() {
++            result.ensure_still_alive();
++            let entry = JSValue::create_empty_array(global, 6)?;
++            entry.put_index(global, 0, bun_string_jsc::create_utf8_for_js(global, &span.name)?)?;
++            entry.put_index(global, 1, JSValue::js_number_from_uint64(span.start as u64))?;
++            entry.put_index(global, 2, JSValue::js_number_from_uint64(span.value.start as u64))?;
++            entry.put_index(global, 3, JSValue::js_number_from_uint64(span.value.end as u64))?;
++            let tokens = JSValue::create_empty_array(global, 0)?;
++            let value_start = span.value.start;
++            let value = &code[span.value];
++            for (i, (range, name)) in bun_css::css_parser::identifier_tokens(value, &arena).enumerate() {
++                tokens.ensure_still_alive();
++                let ident = JSValue::create_empty_array(global, 3)?;
++                ident.put_index(global, 0, JSValue::js_number_from_uint64((value_start + range.start) as u64))?;
++                ident.put_index(global, 1, JSValue::js_number_from_uint64((value_start + range.end) as u64))?;
++                ident.put_index(global, 2, bun_string_jsc::create_utf8_for_js(global, name)?)?;
++                tokens.put_index(global, i as u32, ident)?;
++            }
++            entry.put_index(global, 4, tokens)?;
++            let grammar = bun_css::css_parser::scan_declaration_grammar(span.grammar, &span.name, value, &arena);
++            entry.put_index(global, 5, JSValue::js_number_from_uint64(grammar as u64))?;
++            result.put_index(global, index as u32, entry)?;
++        }
++        let spans = extra.rule_spans.unwrap_or_default();
++        let can_join = spans.len() == sheet.rules.v.len()
++            && !sheet.rules.v.iter().any(|rule| matches!(rule, bun_css::css_rules::CssRule::Namespace(_)))
++            && !imports.iter().any(|record| match record.kind {
++                bun_ast::ImportKind::At | bun_ast::ImportKind::AtConditional => true,
++                bun_ast::ImportKind::Url => {
++                    let url = record.path.text;
++                    !(url.starts_with(b"/") || url.starts_with(b"#")
++                        || url.iter().position(|&byte| byte == b':').is_some_and(|colon|
++                            colon > 0 && url[0].is_ascii_alphabetic()
++                                && url[..colon].iter().copied().all(|byte|
++                                    byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'-' | b'.')
++                                )
++                        ))
++                }
++                _ => false,
++            });
++        let rules = JSValue::create_empty_array(global, spans.len())?;
++        for (index, span) in spans.into_iter().enumerate() {
++            rules.ensure_still_alive();
++            let entry = JSValue::create_empty_array(global, 3)?;
++            entry.put_index(global, 0, JSValue::js_number_from_uint64(span.range.start as u64))?;
++            entry.put_index(global, 1, JSValue::js_number_from_uint64(span.range.end as u64))?;
++            entry.put_index(global, 2, JSValue::js_boolean(span.declarations_only))?;
++            rules.put_index(global, index as u32, entry)?;
++        }
++        let symbols = extra.syntax_spans.unwrap_or_default();
++        let syntax_spans = JSValue::create_empty_array(global, symbols.len())?;
++        for (index, span) in symbols.into_iter().enumerate() {
++            syntax_spans.ensure_still_alive();
++            let entry = JSValue::create_empty_array(global, 3)?;
++            entry.put_index(global, 0, JSValue::js_number_from_uint64(span.start as u64))?;
++            entry.put_index(global, 1, JSValue::js_number_from_uint64(span.kind as u64))?;
++            entry.put_index(global, 2, bun_string_jsc::create_utf8_for_js(global, &span.name)?)?;
++            syntax_spans.put_index(global, index as u32, entry)?;
++        }
++        let errors = JSValue::create_empty_array(global, 0)?;
++        for (index, (message, location)) in log.msgs.get_mut().iter()
++            .filter_map(|message| message.data.location.as_ref().map(|location| (message, location)))
++            .enumerate()
++        {
++            errors.ensure_still_alive();
++            let entry = JSValue::create_empty_array(global, 3)?;
++            entry.put_index(global, 0, JSValue::js_number_from_int32(location.line))?;
++            entry.put_index(global, 1, JSValue::js_number_from_int32(location.column))?;
++            entry.put_index(global, 2, bun_string_jsc::create_utf8_for_js(global, &message.data.text)?)?;
++            errors.put_index(global, index as u32, entry)?;
++        }
++        let analysis = JSValue::create_empty_array(global, 5)?;
++        analysis.put_index(global, 0, result)?;
++        analysis.put_index(global, 1, rules)?;
++        analysis.put_index(global, 2, JSValue::js_boolean(can_join))?;
++        analysis.put_index(global, 3, syntax_spans)?;
++        analysis.put_index(global, 4, errors)?;
++        Ok(analysis)
++    }
++
+     pub(crate) fn scan_imports(
+         &self,
+         cx: &mut JsScope<'_>,
+diff --git a/src/runtime/bin_entry/embed.rs b/src/runtime/bin_entry/embed.rs
+new file mode 100644
+index 0000000000..41b147f876
+--- /dev/null
++++ b/src/runtime/bin_entry/embed.rs
+@@ -0,0 +1,220 @@
++//! Entry points for a host that owns the thread, such as a React Native engine.
++//! The host calls `bun_embed_create` on its JS thread, installs its own globals
++//! on the returned `JSGlobalContextRef`, runs the program with
++//! `bun_embed_run_entry`, and calls `bun_embed_tick` where it drains microtasks.
++//! Every call after `bun_embed_create` must come from that same thread, except
++//! `bun_embed_tick`. The host may run JavaScript on another thread while the JS
++//! thread waits for it (React Native does for synchronous events), so the API
++//! lock is held only while JavaScript runs, as JSC's C API takes it, and a held
++//! microtask delay keeps the lock's release from draining microtasks.
++
++use core::ffi::{c_char, c_int, c_void};
++
++use bun_jsc::js_promise::Status as PromiseStatus;
++use bun_jsc::virtual_machine::VirtualMachine;
++
++static EMBEDDED: bun_core::RacyCell<Option<(&'static VirtualMachine, &'static [u8])>> =
++    bun_core::RacyCell::new(None);
++static JS_THREAD: std::sync::OnceLock<std::thread::ThreadId> = std::sync::OnceLock::new();
++
++unsafe extern "C" {
++    fn BunEmbed__delayMicrotasks(vm: *mut c_void);
++    fn BunEmbed__undelayMicrotasks();
++    #[cfg(target_os = "macos")]
++    fn BunEmbed__setWakeup(fd: c_int, callback: Option<unsafe extern "C" fn(*mut c_void)>, user: *mut c_void);
++    #[cfg(target_os = "macos")]
++    fn BunEmbed__rearmWakeup();
++}
++
++fn jsc_vm(vm: &VirtualMachine) -> *mut c_void {
++    std::ptr::from_ref(vm.global().vm()).cast_mut().cast()
++}
++
++/// Drains microtasks, and on the JS thread runs bun's ready tasks too.
++fn tick(vm: &VirtualMachine) {
++    let _lock = vm.global().vm().get_api_lock();
++    // ending the delay drains JSC's queue
++    unsafe { BunEmbed__undelayMicrotasks() };
++    if JS_THREAD.get() == Some(&std::thread::current().id()) {
++        let el = vm.event_loop();
++        el.tick_immediate_tasks();
++        el.promote_yield_tasks();
++        el.run_imminent_gc_timer();
++        let loop_ = el.usockets_loop();
++        loop_.ref_();
++        loop_.tick_without_idle();
++        loop_.unref();
++        crate::jsc_hooks::timer_all().drain_timers(vm);
++        vm.tick();
++        vm.on_after_event_loop();
++        #[cfg(target_os = "macos")]
++        unsafe { BunEmbed__rearmWakeup() };
++    }
++    unsafe { BunEmbed__delayMicrotasks(jsc_vm(vm)) };
++}
++
++fn embedded() -> (&'static VirtualMachine, &'static [u8]) {
++    // SAFETY: the owning thread writes only while no callback can enter this VM.
++    unsafe { (*EMBEDDED.get()).expect("bun_embed_create was not called") }
++}
++
++/// Returns the program's `JSGlobalContextRef`, or null when this image has no
++/// compiled program or it failed to start (the reason is printed to stderr).
++///
++/// # Safety
++/// `argv` must hold `argc` NUL-terminated strings that live for the process.
++/// Call on one thread, after destroying any earlier context.
++#[unsafe(no_mangle)]
++pub(crate) unsafe extern "C" fn bun_embed_create(argc: c_int, argv: *const *const c_char) -> *mut c_void {
++    let thread = std::thread::current().id();
++    let first = JS_THREAD.get().is_none();
++    assert_eq!(JS_THREAD.get_or_init(|| thread), &thread);
++    // SAFETY: the owner is the only writer and no context has been returned yet.
++    assert!(unsafe { (*EMBEDDED.get()).is_none() });
++    if first {
++    #[cfg(any(target_os = "android", all(target_os = "linux", not(target_env = "gnu"))))]
++    {
++        unsafe extern "C" {
++            safe fn Bun__askForAddressSpaceToStart();
++        }
++        Bun__askForAddressSpaceToStart();
++    }
++    unsafe { bun_core::init_argv(argc, argv.cast()) };
++    bun_crash_handler::init();
++    bun_core::output::stdio::init();
++    }
++    bun_core::StackCheck::configure_thread();
++
++    let Some((vm, entry)) = crate::cli::Cli::embed_start(first) else {
++        bun_core::output::flush();
++        return core::ptr::null_mut();
++    };
++    {
++        let _lock = vm.global().vm().get_api_lock();
++        unsafe { BunEmbed__delayMicrotasks(jsc_vm(vm)) };
++    }
++    // SAFETY: the JS thread publishes after installing the new context.
++    unsafe { *EMBEDDED.get() = Some((vm, entry)) };
++    // A `JSGlobalContextRef` is the `JSGlobalObject` pointer (JSC's APICast.h).
++    std::ptr::from_ref(vm.global()).cast_mut().cast()
++}
++
++/// Releases the current context; the process and compiled program remain loaded.
++///
++/// # Safety
++/// On its creating thread, outside JS. Native callbacks must be detached and
++/// all host references to the context and its JS objects must be released.
++#[unsafe(no_mangle)]
++pub(crate) unsafe extern "C" fn bun_embed_destroy() {
++    assert_eq!(JS_THREAD.get(), Some(&std::thread::current().id()));
++    #[cfg(target_os = "macos")]
++    unsafe { BunEmbed__setWakeup(-1, None, core::ptr::null_mut()) };
++    let (vm, _) = unsafe { (*EMBEDDED.get()).take().expect("no embedded VM to destroy") };
++    let lock = vm.global().vm().get_api_lock();
++    vm.forbid_script();
++    unsafe { BunEmbed__undelayMicrotasks() };
++    // The teardown consumes the lock's reference to the old JSC VM.
++    core::mem::forget(lock);
++    unsafe { VirtualMachine::destroy_embedded() };
++    unsafe { crate::cli::Cli::embed_reset() };
++}
++
++/// Runs the compiled entry module. Returns 0 on success. On a thrown error it
++/// returns 1 and writes the thrown value (a `JSValueRef`) to `exception`; on a
++/// load failure it returns 2 after printing the reason.
++///
++/// # Safety
++/// After a successful `bun_embed_create`, on its thread; `exception` is null or writable.
++#[unsafe(no_mangle)]
++pub(crate) unsafe extern "C" fn bun_embed_run_entry(exception: *mut *const c_void) -> c_int {
++    let (vm, entry) = embedded();
++    let lock = vm.global().vm().get_api_lock();
++    // loading waits for the entry's promise, which takes microtasks
++    unsafe { BunEmbed__undelayMicrotasks() };
++    let status = match vm.load_entry_point(Some(entry)) {
++        Ok(promise) => {
++            if promise.status() == PromiseStatus::Rejected {
++                let thrown = promise.result(vm.jsc_vm());
++                promise.set_handled();
++                if !exception.is_null() {
++                    // SAFETY: caller-provided out slot. A `JSValueRef` is the encoded value.
++                    unsafe { *exception = thrown.encoded() as *const c_void };
++                }
++                1
++            } else {
++                vm.tick();
++                0
++            }
++        }
++        Err(err) => {
++            bun_core::Output::err(err, "the embedded program's entry failed to load", ());
++            2
++        }
++    };
++    unsafe { BunEmbed__delayMicrotasks(jsc_vm(vm)) };
++    drop(lock);
++    bun_core::output::flush();
++    status
++}
++
++/// Drains microtasks without blocking, and on the JS thread runs ready tasks.
++///
++/// # Safety
++/// After a successful `bun_embed_create`, on its thread or on one the JS thread
++/// waits for.
++#[unsafe(no_mangle)]
++pub(crate) unsafe extern "C" fn bun_embed_tick() {
++    tick(embedded().0);
++}
++
++/// Registers a coalesced readiness notification on Darwin's main queue.
++/// The callback may tick immediately or schedule a tick.
++/// Passing null unregisters and prevents further calls to the previous user.
++///
++/// # Safety
++/// Call after create, on the main JS thread. User stays live until unregister.
++#[cfg(target_os = "macos")]
++#[unsafe(no_mangle)]
++pub(crate) unsafe extern "C" fn bun_embed_set_wakeup(
++    callback: Option<unsafe extern "C" fn(*mut c_void)>, user: *mut c_void,
++) {
++    assert_eq!(JS_THREAD.get(), Some(&std::thread::current().id()));
++    let vm = embedded().0;
++    vm.event_loop().ensure_waker();
++    unsafe { BunEmbed__setWakeup(vm.event_loop().usockets_loop().fd(), callback, user) };
++}
++
++/// Milliseconds until the next timer, zero for ready work, NaN when idle.
++/// This query does not fire timers or invoke JavaScript.
++///
++/// # Safety
++/// Call after create, on its JS thread.
++#[unsafe(no_mangle)]
++pub(crate) unsafe extern "C" fn bun_embed_next_timeout() -> f64 {
++    assert_eq!(JS_THREAD.get(), Some(&std::thread::current().id()));
++    let vm = embedded().0;
++    let el = vm.event_loop();
++    if el.has_pending_tasks() || el.immediate_task_count() > 0 || el.has_yield_tasks()
++        || !el.imminent_gc_timer.load(core::sync::atomic::Ordering::Acquire).is_null() {
++        return 0.0;
++    }
++    crate::jsc_hooks::timer_all().next_timeout_ms()
++}
++
++/// Reclaims free allocator pages after the host's JS thread goes idle.
++#[unsafe(no_mangle)]
++pub(crate) extern "C" fn bun_embed_collect_idle() {
++    bun_alloc::mimalloc::mi_on_thread_idle();
++}
++
++/// Collects unreachable JS cells and returns freed allocator pages to the OS.
++///
++/// # Safety
++/// Call after create, on the JS thread.
++#[unsafe(no_mangle)]
++pub(crate) unsafe extern "C" fn bun_embed_collect_full() {
++    assert_eq!(JS_THREAD.get(), Some(&std::thread::current().id()));
++    let vm = embedded().0;
++    let _lock = vm.global().vm().get_api_lock();
++    vm.garbage_collect_from_js(true);
++}
+diff --git a/src/runtime/bin_entry/mod.rs b/src/runtime/bin_entry/mod.rs
+index 3cb5a39fae..2115efa9fa 100644
+--- a/src/runtime/bin_entry/mod.rs
++++ b/src/runtime/bin_entry/mod.rs
+@@ -33,6 +33,7 @@
+ use core::ffi::c_int;
+ 
+ mod c_abi_exports;
++mod embed;
+ 
+ // Force-link `bun_platform` so its `#[no_mangle]` C exports
+ // (`sys_epoll_pwait2`, …) reach the linker.
+diff --git a/src/runtime/cli/mod.rs b/src/runtime/cli/mod.rs
+index 58b9e73f09..105c932ebd 100644
+--- a/src/runtime/cli/mod.rs
++++ b/src/runtime/cli/mod.rs
+@@ -388,6 +388,39 @@ pub(crate) mod cli {
+         }
+         Global::exit(0)
+     }
++
++    static EMBED_LOG: bun_core::RacyCell<core::mem::MaybeUninit<bun_ast::Log>> =
++        bun_core::RacyCell::new(core::mem::MaybeUninit::uninit());
++
++    /// `start` for an embedder: the same process setup, then the embedded
++    /// program's VM on the calling thread with its entry not yet run.
++    pub(crate) fn embed_start(first: bool
++    ) -> Option<(&'static bun_jsc::virtual_machine::VirtualMachine, &'static [u8])> {
++        if first {
++            bun_crash_handler::cli_state::set_main_thread_id(bun_threading::current_thread_id());
++            bun_core::set_start_time(bun_core::time::nano_timestamp());
++            unsafe { (*super::CLI_ARENA.get()).write(bun_alloc::Arena::new()) };
++        }
++        // The previous VM's log was dropped after its teardown.
++        let log: &'static bun_ast::Log =
++            unsafe { (*EMBED_LOG.get()).write(bun_ast::Log::init()) };
++        match Command::embed_boot(log, first) {
++            Ok(booted) => booted,
++            Err(err) => {
++                let _ = log.print(bun_core::Output::error_writer());
++                bun_core::Output::err(err, "the embedded program failed to start", ());
++                None
++            }
++        }
++    }
++
++    pub(crate) unsafe fn embed_reset() {
++        // The VM, its workers and outstanding jobs can no longer use the CLI log.
++        unsafe {
++            Command::embed_reset();
++            (*EMBED_LOG.get()).assume_init_drop();
++        }
++    }
+ }
+ pub(crate) use cli as Cli;
+ 
+@@ -1152,6 +1185,9 @@ pub(crate) mod command {
+ 
+     type CmdResult = crate::Result<()>;
+ 
++    static EMBED_CONTEXT_DATA: bun_core::RacyCell<core::mem::MaybeUninit<ContextData>> =
++        bun_core::RacyCell::new(core::mem::MaybeUninit::uninit());
++
+     /// `bun build --compile` standalone-executable boot. Never taken for a
+     /// plain `bun` binary; out-lined so the ~2 KB of argv-splice / ctx-setup
+     /// code is not decoded on the `bun --version` path.
+@@ -1161,6 +1197,36 @@ pub(crate) mod command {
+         graph: &'static bun_standalone_graph::Graph,
+         uninit: UninitContext<'_>,
+     ) -> CmdResult {
++        let (ctx, entry_name, graph) = standalone_context(graph, uninit)?;
++        super::run_command::RunCommand::boot_standalone(ctx, entry_name, graph)?;
++        Ok(())
++    }
++
++    /// The embedded program's VM, ready for its entry, without Bun's event loop.
++    /// `None` when this image holds no compiled program.
++    pub(crate) fn embed_boot(
++        log: &'static bun_ast::Log,
++        first: bool,
++    ) -> crate::Result<Option<(&'static bun_jsc::virtual_machine::VirtualMachine, &'static [u8])>> {
++        let Some(graph) = bun_standalone_graph::Graph::from_executable() else {
++            return Ok(None);
++        };
++        let uninit = UninitContext {
++            slot: unsafe { &mut *EMBED_CONTEXT_DATA.get() },
++            log,
++        };
++        let (ctx, entry_name, graph) = standalone_context(graph?, uninit)?;
++        Ok(Some(super::run_command::RunCommand::boot_standalone_vm(ctx, entry_name, graph, first)?))
++    }
++
++    pub(crate) unsafe fn embed_reset() {
++        unsafe { (*EMBED_CONTEXT_DATA.get()).assume_init_drop() };
++    }
++
++    fn standalone_context<'a>(
++        graph: &'static bun_standalone_graph::Graph,
++        uninit: UninitContext<'a>,
++    ) -> crate::Result<(&'a mut ContextData, Box<[u8]>, &'static bun_standalone_graph::Graph)> {
+         #[cfg(bun_hardened)]
+         if bun_resolver::StandaloneModuleGraph::compiled_program(graph).is_some() {
+             bun_jsc::compiled_program::deny_write_execute_memory();
+@@ -1236,8 +1302,7 @@ pub(crate) mod command {
+             .collect();
+ 
+         let entry_name = graph.main_module_path().to_vec().into_boxed_slice();
+-        super::run_command::RunCommand::boot_standalone(ctx, entry_name, graph)?;
+-        Ok(())
++        Ok((ctx, entry_name, graph))
+     }
+ 
+     /// `bun [run] <script>` / `bun --version` / bare `bun`. The dominant tag
+diff --git a/src/runtime/cli/run_command.rs b/src/runtime/cli/run_command.rs
+index cf0c4f85b5..3c09a47781 100644
+--- a/src/runtime/cli/run_command.rs
++++ b/src/runtime/cli/run_command.rs
+@@ -972,6 +972,7 @@ Full documentation is available at <magenta>https://bun.com/docs/cli/run<r>
+             one_shot: bun_jsc::is_one_shot_eval_invocation()
+                 && !ctx.runtime_options.eval.reads_configuration,
+             runs_compiled_code: crate::cli::run_compiled::runs_compiled_code(),
++            runs_wide_program: crate::cli::run_compiled::runs_wide_program(),
+             locks_builtins: crate::cli::run_compiled::is_checked(),
+             ..Default::default()
+         });
+@@ -1140,14 +1141,34 @@ Full documentation is available at <magenta>https://bun.com/docs/cli/run<r>
+         entry_path: Box<[u8]>,
+         graph: &'static bun_standalone_graph::Graph,
+     ) -> crate::Result<()> {
++        let (vm, entry) = Self::boot_standalone_vm(ctx, entry_path, graph, true)?;
++        Run {
++            ctx,
++            vm,
++            entry_path: Some(entry),
++            unchecked: None,
++        }
++        .start()
++    }
++
++    /// Everything `boot_standalone` does before the event loop, so an embedder
++    /// can own the thread and run the entry itself.
++    pub(crate) fn boot_standalone_vm(
++        ctx: &mut ContextData,
++        entry_path: Box<[u8]>,
++        graph: &'static bun_standalone_graph::Graph,
++        first: bool,
++    ) -> crate::Result<(&'static VirtualMachine, &'static [u8])> {
+         use bun_standalone_graph::StandaloneModuleGraph::Flags as GraphFlags;
+ 
+         crate::cli::startup_options::refuse_code_the_compiler_did_not_see();
+         let program = bun_resolver::StandaloneModuleGraph::compiled_program(graph);
+         let runs_compiled_code = program.is_some();
+         // argv belongs to the compiled program, so a `-e` or `-p` in it is not ours.
++        if first {
+         bun_jsc::initialize(bun_jsc::InitializeOptions {
+             runs_compiled_code,
++            runs_wide_program: program.is_some_and(bun_jsc::compiled_program::uses_wide_references),
+             ..Default::default()
+         });
+         bun_analytics::features::standalone_executable.fetch_add(1, Ordering::Relaxed);
+@@ -1155,6 +1176,7 @@ Full documentation is available at <magenta>https://bun.com/docs/cli/run<r>
+             bun_analytics::features::cross_compiled_bytecode.fetch_add(1, Ordering::Relaxed);
+         }
+         bun_ast::initialize_store();
++        }
+ 
+         // Load bunfig.toml unless disabled by compile flags. Config loading
+         // with execArgv is handled earlier in `Command::start` via `init()`.
+@@ -1194,7 +1216,8 @@ Full documentation is available at <magenta>https://bun.com/docs/cli/run<r>
+         // `vm.main` is a BACKREF (`*const [u8]`) into `entry_path`'s heap
+         // buffer and the runner never returns, so the allocation is
+         // process-lifetime by construction.
+-        let entry: &'static [u8] = Box::leak(entry_path);
++        static ENTRY: std::sync::OnceLock<Box<[u8]>> = std::sync::OnceLock::new();
++        let entry = ENTRY.get_or_init(|| entry_path).as_ref();
+         vm.set_main(Some(entry));
+ 
+         let defines_ok = vm.transpiler.with_mut(|b| {
+@@ -1231,13 +1254,7 @@ Full documentation is available at <magenta>https://bun.com/docs/cli/run<r>
+         );
+         Self::do_preconnect(&ctx.runtime_options.preconnect);
+ 
+-        Run {
+-            ctx,
+-            vm,
+-            entry_path: Some(entry),
+-            unchecked: None,
+-        }
+-        .start()
++        Ok((vm, entry))
+     }
+ }
+ 
+diff --git a/src/runtime/cli/run_compiled.rs b/src/runtime/cli/run_compiled.rs
+index 8a35a8705f..4da61d7d8c 100644
+--- a/src/runtime/cli/run_compiled.rs
++++ b/src/runtime/cli/run_compiled.rs
+@@ -1167,6 +1167,12 @@ pub(crate) fn runs_compiled_code() -> bool {
+     IS_FROM_DESCRIPTOR.load(Ordering::Relaxed)
+ }
+ 
++pub(crate) fn runs_wide_program() -> bool {
++    graph()
++        .and_then(bun_resolver::StandaloneModuleGraph::compiled_program)
++        .is_some_and(bun_jsc::compiled_program::uses_wide_references)
++}
++
+ /// `--isolate=modules`: a module graph for each test file in one global object, whose properties are put back between files. What puts them back is a
+ /// module of Bun's own code that the runner loads for itself. A compiled program holds what its files name and refuses the text of the rest: there
+ /// each file gets a global object of its own, as under `--isolate`.
+diff --git a/src/runtime/cli/test_command.rs b/src/runtime/cli/test_command.rs
+index 8c2363a010..8a2c007f0f 100644
+--- a/src/runtime/cli/test_command.rs
++++ b/src/runtime/cli/test_command.rs
+@@ -2620,6 +2620,7 @@ impl TestCommand {
+             short_lived_globals: ctx.test_options.isolate
+                 && !run_compiled::test_files_share_global(ctx),
+             runs_compiled_code: run_compiled::runs_compiled_code(),
++            runs_wide_program: run_compiled::runs_wide_program(),
+             locks_builtins: run_compiled::is_checked(),
+             ..Default::default()
+         });
+diff --git a/src/runtime/dns_jsc/dns_sd.rs b/src/runtime/dns_jsc/dns_sd.rs
+index 0e601a6e18..56c12d72ca 100644
+--- a/src/runtime/dns_jsc/dns_sd.rs
++++ b/src/runtime/dns_jsc/dns_sd.rs
+@@ -16,6 +16,7 @@ pub(crate) type DNSServiceProtocol = u32;
+ 
+ pub(crate) const FLAGS_MORE_COMING: DNSServiceFlags = 0x1;
+ pub(crate) const FLAGS_ADD: DNSServiceFlags = 0x2;
++const FLAGS_FORCE_MULTICAST: DNSServiceFlags = 0x400;
+ const FLAGS_RETURN_INTERMEDIATES: DNSServiceFlags = 0x1000;
+ const FLAGS_SHARE_CONNECTION: DNSServiceFlags = 0x4000;
+ const FLAGS_SUPPRESS_UNUSABLE: DNSServiceFlags = 0x8000;
+@@ -45,12 +46,36 @@ type QueryRecordReply = unsafe extern "C" fn(
+     context: *mut c_void,
+ );
+ 
++type AddressReply = unsafe extern "C" fn(
++    sd_ref: DNSServiceRef,
++    flags: DNSServiceFlags,
++    interface_index: u32,
++    error_code: DNSServiceErrorType,
++    hostname: *const c_char,
++    address: *const Sockaddr,
++    ttl: u32,
++    context: *mut c_void,
++);
++
++unsafe extern "C" {
++    safe fn BunEmbed__isIOS() -> bool;
++}
++
+ // libsystem_dnssd.dylib is part of the libSystem umbrella and always linked.
+ unsafe extern "C" {
+     fn DNSServiceCreateConnection(sd_ref: *mut DNSServiceRef) -> DNSServiceErrorType;
+     fn DNSServiceRefSockFD(sd_ref: DNSServiceRef) -> c_int;
+     fn DNSServiceProcessResult(sd_ref: DNSServiceRef) -> DNSServiceErrorType;
+     fn DNSServiceRefDeallocate(sd_ref: DNSServiceRef);
++    fn DNSServiceGetAddrInfo(
++        sd_ref: *mut DNSServiceRef,
++        flags: DNSServiceFlags,
++        interface_index: u32,
++        protocol: DNSServiceProtocol,
++        hostname: *const c_char,
++        callback: AddressReply,
++        context: *mut c_void,
++    ) -> DNSServiceErrorType;
+     fn DNSServiceQueryRecord(
+         sd_ref: *mut DNSServiceRef,
+         flags: DNSServiceFlags,
+@@ -377,6 +402,44 @@ unsafe extern "C" fn on_reply(
+     );
+ }
+ 
++unsafe extern "C" fn on_address_reply(
++    sd_ref: DNSServiceRef,
++    flags: DNSServiceFlags,
++    interface_index: u32,
++    error_code: DNSServiceErrorType,
++    hostname: *const c_char,
++    address: *const Sockaddr,
++    ttl: u32,
++    context: *mut c_void,
++) {
++    let family = if error_code == ERR_NO_ERROR {
++        // SAFETY: a successful reply supplies a sockaddr of the reported family.
++        unsafe { address.as_ref() }.map(|addr| c_int::from(addr.sa_family))
++    } else {
++        None
++    };
++    let (rrtype, data, len) = unsafe {
++        match family {
++            Some(netc::AF_INET) => {
++                let addr = address.cast::<netc::sockaddr_in>();
++                (TYPE_A, (&raw const (*addr).sin_addr).cast(), 4)
++            }
++            Some(netc::AF_INET6) => {
++                let addr = address.cast::<netc::sockaddr_in6>();
++                (TYPE_AAAA, (&raw const (*addr).sin6_addr).cast(), 16)
++            }
++            _ => (0, ptr::null(), 0),
++        }
++    };
++    // SAFETY: the sockaddr is borrowed only for this callback; context has the same owner as a record reply.
++    unsafe {
++        on_reply(
++            sd_ref, flags, interface_index, error_code, hostname, rrtype, CLASS_IN, len, data, ttl,
++            context,
++        )
++    };
++}
++
+ /// One per event loop: owns the primary `DNSServiceRef` + `FilePoll`; lookups are ShareConnection subordinates.
+ pub(crate) struct SharedConnection {
+     /// Before `main_ref`: it holds the subordinate refs, which have to drop first.
+@@ -494,7 +557,16 @@ impl SharedConnection {
+         protocol: DNSServiceProtocol,
+         suppress: DNSServiceFlags,
+     ) -> Option<FamilyRefs> {
+-        let flags = FLAGS_SHARE_CONNECTION | FLAGS_TIMEOUT | FLAGS_RETURN_INTERMEDIATES | suppress;
++        let mut flags = FLAGS_SHARE_CONNECTION | FLAGS_TIMEOUT | FLAGS_RETURN_INTERMEDIATES | suppress;
++        let ios = BunEmbed__isIOS();
++        if ios {
++            let host = query.hostname.as_bytes();
++            let host = host.strip_suffix(b".").unwrap_or(host);
++            if host.len() > 6 && host[host.len() - 6..].eq_ignore_ascii_case(b".local") {
++                // a cold .local name needs a multicast address lookup.
++                flags |= FLAGS_FORCE_MULTICAST;
++            }
++        }
+         // Sent as given: the daemon tries search domains only for a name with no trailing dot.
+         let name = query.hostname.as_ptr().cast::<c_char>();
+         let context = query.as_ptr().cast();
+@@ -508,8 +580,18 @@ impl SharedConnection {
+             let mut sub: DNSServiceRef = self.main_ref.0.as_ptr();
+             // SAFETY: FFI; `name` is NUL-terminated (copied by dns_sd); `context` is only stored.
+             let err = unsafe {
+-                match query_record_allowing_failover() {
+-                    Some((query_record, allow_failover)) => query_record(
++                if ios {
++                    DNSServiceGetAddrInfo(
++                        &raw mut sub,
++                        flags,
++                        0,
++                        family,
++                        name,
++                        on_address_reply,
++                        context,
++                    )
++                } else if let Some((query_record, allow_failover)) = query_record_allowing_failover() {
++                    query_record(
+                         &raw mut sub,
+                         flags,
+                         0,
+@@ -519,8 +601,9 @@ impl SharedConnection {
+                         allow_failover,
+                         on_reply,
+                         context,
+-                    ),
+-                    None => DNSServiceQueryRecord(
++                    )
++                } else {
++                    DNSServiceQueryRecord(
+                         &raw mut sub,
+                         flags,
+                         0,
+@@ -529,7 +612,7 @@ impl SharedConnection {
+                         CLASS_IN,
+                         on_reply,
+                         context,
+-                    ),
++                    )
+                 }
+             };
+             if err != ERR_NO_ERROR {
+diff --git a/src/runtime/node/node_fs.rs b/src/runtime/node/node_fs.rs
+index ce3863af5d..0aac1455cd 100644
+--- a/src/runtime/node/node_fs.rs
++++ b/src/runtime/node/node_fs.rs
+@@ -694,8 +694,10 @@ fn read_file_in_graph(
+     None
+ }
+ 
+-fn embedded_file_of_compiled_program(path: &[u8]) -> Option<&'static bun_standalone_graph::File> {
+-    compiled_program_graph()?.find_data(path)
++fn embedded_copy_source(path: &[u8]) -> Option<&'static bun_standalone_graph::File> {
++    graph_before_disk(path)
++        .or_else(|| graph_after_disk(path))?
++        .find_data(path)
+ }
+ 
+ fn is_embedded_in_compiled_program(path: &[u8]) -> bool {
+@@ -4744,7 +4746,7 @@ impl NodeFS {
+             Ok(_) => Ok(()),
+             Err(err)
+                 if err.get_errno() == E::ENOENT
+-                    && embedded_file_of_compiled_program(args.src.slice()).is_some() =>
++                    && embedded_copy_source(args.src.slice()).is_some() =>
+             {
+                 Self::copy_embedded_file(&args.src, &args.dest, args.mode.shouldnt_overwrite())
+             }
+@@ -4765,7 +4767,7 @@ impl NodeFS {
+         is_exclusive: bool,
+     ) -> Maybe<ret::CopyFile> {
+         let copied = (|| {
+-            let file = embedded_file_of_compiled_program(src.slice())
++            let file = embedded_copy_source(src.slice())
+                 .ok_or_else(|| sys::Error::from_code(E::ENOENT, sys::Tag::copyfile))?;
+             let mut dest_buf = Path::new();
+             let overwrite_flag = if is_exclusive {
+@@ -7299,22 +7301,54 @@ impl NodeFS {
+         }
+         let os_path = |path: &PathLike| path.os_path().map_err(|_| cp_name_too_long(path.slice()));
+         let copied = self.cp_sync_inner(&mut os_path(&args.src)?, &mut os_path(&args.dest)?, args);
+-        let copied = copied.or_else(|err| Self::copy_embedded_source(err, args));
++        let copied = copied.or_else(|err| self.copy_embedded_source(err, args));
+         copied.inspect(|()| note_copied(args.dest.slice()))
+     }
+ 
+-    /// The disk has failed with `err`. Copies the file that the program finds in the executable at `args.src`.
+-    fn copy_embedded_source(err: sys::Error, args: &args::Cp) -> Maybe<ret::Cp> {
+-        if err.get_errno() != E::ENOENT
+-            || embedded_file_of_compiled_program(args.src.slice()).is_none()
+-        {
++    fn copy_embedded_source(&mut self, err: sys::Error, args: &args::Cp) -> Maybe<ret::Cp> {
++        if err.get_errno() != E::ENOENT {
+             return Err(err);
+         }
+         let is_exclusive = args.flags.error_on_exist || !args.flags.force;
+-        match Self::copy_embedded_file(&args.src, &args.dest, is_exclusive) {
++        let copy_file = |src: &PathLike<'_>, dest: &PathLike<'_>| match Self::copy_embedded_file(
++            src,
++            dest,
++            is_exclusive,
++        ) {
+             Err(err) if err.get_errno() == E::EEXIST && !args.flags.error_on_exist => Ok(()),
+             copied => copied,
++        };
++        let source = args.src.slice();
++        if embedded_copy_source(source).is_some() {
++            return copy_file(&args.src, &args.dest);
+         }
++        let Some(mut entries) = graph_before_disk(source).and_then(|graph| graph.readdir(source, true))
++        else {
++            return Err(err);
++        };
++        if !args.flags.recursive {
++            return Err(sys::Error::from_code(E::EISDIR, sys::Tag::copyfile).with_path(source));
++        }
++        let mut mkdir = |path| {
++            self.mkdir_recursive(&args::Mkdir {
++                path,
++                recursive: true,
++                always_return_none: true,
++                ..Default::default()
++            })
++        };
++        mkdir(PathLike::borrowed(args.dest.slice()))?;
++        entries.sort_unstable();
++        for (entry, is_dir) in entries {
++            let dest = PathLike::owned([args.dest.slice(), b"/", &entry].concat());
++            if is_dir {
++                mkdir(dest)?;
++            } else {
++                let src = PathLike::owned([source, b"/", &entry].concat());
++                copy_file(&src, &dest)?;
++            }
++        }
++        Ok(())
+     }
+ 
+     fn copy_embedded_source_at(
+@@ -7324,7 +7358,7 @@ impl NodeFS {
+         args: &args::Cp,
+     ) -> Maybe<ret::Cp> {
+         let err = err.with_path(&path_to_show(src));
+-        Self::copy_embedded_source(err, args)
++        self.copy_embedded_source(err, args)
+     }
+ 
+     fn cp_sync_inner(
+diff --git a/src/runtime/timer/WTFTimer.rs b/src/runtime/timer/WTFTimer.rs
+index a21c52131d..c89a603657 100644
+--- a/src/runtime/timer/WTFTimer.rs
++++ b/src/runtime/timer/WTFTimer.rs
+@@ -97,6 +97,13 @@ impl WTFTimer {
+         let this = ptr::from_ref(self);
+         let self_opaque = this.cast_mut().cast::<()>();
+         let imminent = self.imminent.get();
++        let vm = unsafe { self.vm.as_ref() };
++        let state = unsafe { &*crate::jsc_hooks::runtime_state_ptr_of(self.vm.as_ptr()) };
++        let wake_owner = || {
++            if state.timer.thread_id != std::thread::current().id() {
++                vm.wakeup();
++            }
++        };
+ 
+         // There's only one of these per VM, and each VM has its own imminent_gc_timer.
+         // Only set imminent if it's not already set to avoid overwriting another timer.
+@@ -107,6 +114,7 @@ impl WTFTimer {
+                 Ordering::SeqCst,
+                 Ordering::SeqCst,
+             );
++            wake_owner();
+             return;
+         }
+         // Clear imminent if this timer was the one that set it.
+@@ -135,11 +143,11 @@ impl WTFTimer {
+         // SAFETY: `self.vm` owns this timer's heap; `wtf_arm` is safe from any thread.
+         // `self` is pinned in the box that `WTFTimer__create` allocated.
+         unsafe {
+-            let state = crate::jsc_hooks::runtime_state_ptr_of(self.vm.as_ptr());
+-            (*state)
++            state
+                 .timer
+                 .wtf_arm(&raw const (*this).event_loop_timer, &interval);
+         }
++        wake_owner();
+     }
+ 
+     #[bun_uws::uws_callback(export = "WTFTimer__cancel", no_catch)]
+diff --git a/src/runtime/timer/mod.rs b/src/runtime/timer/mod.rs
+index 7bf2790099..8c720ca912 100644
+--- a/src/runtime/timer/mod.rs
++++ b/src/runtime/timer/mod.rs
+@@ -475,6 +475,18 @@ impl All {
+         }
+     }
+ 
++    pub(crate) fn next_timeout_ms(&self) -> f64 {
++        debug_assert_eq!(self.thread_id, std::thread::current().id());
++        let regular = self.timers.peek().map(|timer| unsafe { (*timer).next.get() });
++        let wtf = self.wtf_timers.lock().peek().map(|timer| unsafe { (*timer).next.get() });
++        let Some(next) = Self::soonest(regular, wtf) else { return f64::NAN; };
++        if self.is_due_when_idle() { return 0.0; }
++        let now = Timespec::now(TimespecMockMode::ForceRealTime);
++        if !next.greater(&now) { return 0.0; }
++        let delay = next.duration(&now);
++        delay.sec as f64 * 1000.0 + delay.nsec as f64 / 1_000_000.0
++    }
++
+     /// Called from `EventLoop::auto_tick` to compute the epoll/kqueue timeout.
+     /// Returns `true` if `spec` was written. `now_out` receives the monotonic reading this
+     /// took, if any, for the caller to share with the tick (see `NOW_NS_UNKNOWN`).
+diff --git a/src/standalone_graph/StandaloneModuleGraph.rs b/src/standalone_graph/StandaloneModuleGraph.rs
+index c71cd1fa3c..87b503ad6d 100644
+--- a/src/standalone_graph/StandaloneModuleGraph.rs
++++ b/src/standalone_graph/StandaloneModuleGraph.rs
+@@ -140,6 +140,25 @@ pub fn apply_standalone_runtime_flags(
+     b.resolver.opts.load_package_json = !graph.flags.contains(Flags::DISABLE_AUTOLOAD_PACKAGE_JSON);
+ }
+ 
++impl bun_resolver::fs::EmbeddedFileSystem for StandaloneModuleGraph {
++    fn mount(&self) -> &'static [u8] {
++        BASE_PUBLIC_PATH.trim_end_matches('/').as_bytes()
++    }
++
++    fn read(&self, path: &[u8]) -> Option<&[u8]> {
++        self.find_data(path).map(|file| file.contents.as_bytes())
++    }
++
++    fn read_dir(&self, path: &[u8]) -> Option<Vec<(Box<[u8]>, bool)>> {
++        let mut buffer = path::Path::new();
++        let path = Self::normalize_dir_path(path, &mut buffer);
++        if path == self.mount() {
++            return Some(self.list_folder(path, false));
++        }
++        self.readdir(path, false)
++    }
++}
++
+ // A runtime `suffix: &[u8]` parameter cannot be
+ // const-concatenated. All callers pass either `""` or `"root/"`, so the runtime
+ // variant special-cases those two literals (`unreachable!` guards anything new).
+@@ -3416,6 +3435,7 @@ impl StandaloneModuleGraph {
+         };
+         let graph = Self::from_bytes(base, len, offsets, payload_file)?;
+         let graph = INSTANCE.get_or_init(|| graph);
++        bun_resolver::fs::set_embedded_filesystem(graph);
+         graph.prefetch_startup_pages();
+         Ok(Some(graph))
+     }
