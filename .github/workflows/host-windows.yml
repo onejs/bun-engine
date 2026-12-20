@@ -5,6 +5,11 @@ on:
     branches: [main]
     paths: [BUN_COMMIT, host-patches/**, .github/workflows/host-windows.yml]
   workflow_dispatch:
+    inputs:
+      host_patch:
+        description: Apply One's host patch (off builds plain Bun at BUN_COMMIT for comparison)
+        type: boolean
+        default: true
 
 permissions:
   contents: read
@@ -41,7 +46,7 @@ jobs:
           git -C ..\bun-src remote add origin https://github.com/oven-sh/bun.git
           git -C ..\bun-src -c core.longpaths=true fetch -q --depth 1 origin $commit
           git -C ..\bun-src -c core.longpaths=true checkout -q FETCH_HEAD
-          git -C ..\bun-src apply --whitespace=nowarn (Resolve-Path host-patches\one-host.patch)
+          if ('${{ inputs.host_patch }}' -ne 'false') { git -C ..\bun-src apply --whitespace=nowarn (Resolve-Path host-patches\one-host.patch) }
 
       - name: Install LLVM, NASM and Rust
         run: |
@@ -99,17 +104,11 @@ jobs:
           name: bun-windows-x64-symbols
           path: bun.pdb
 
-      # the One starter bundle crashes this host; run it under cdb with the matching symbols
-      - name: Bundle One's starter under the debugger
-        if: always() && github.event_name == 'workflow_dispatch'
+      # One's bundler compiles oxc's Wasm more than once; upstream Bun on Windows does this six times without a fault
+      - name: Compile oxc's Wasm repeatedly
         working-directory: ..
         run: |
-          git clone --depth 1 --branch windows-ci https://github.com/onejs/one.git one
-          Set-Location one/source
-          bun install --ignore-scripts --filter '@one-v3/framework' --filter '@one/native-engine'
-          $cdb = Get-ChildItem 'C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\cdb.exe' -ErrorAction SilentlyContinue | Select-Object -First 1
-          $bun = Resolve-Path ../../bun-src/build/release/bun.exe
-          Get-ChildItem (Split-Path $bun) -Filter *.pdb | Format-Table Name, Length
-          if (-not $cdb) { Write-Host 'no cdb on this runner'; & $bun packages/peach-engine/core-abi/windows/bundle.ts --project examples/one-v3-starter --routes routes --out "$env:RUNNER_TEMP/starter"; exit 0 }
-          & $cdb.FullName -lines -y "$(Split-Path $bun)" -c "sxd *; sxe av; g; .lastevent; .ecxr; kn 60; ~* kn 25; q" $bun packages/peach-engine/core-abi/windows/bundle.ts --project examples/one-v3-starter --routes routes --out "$env:RUNNER_TEMP/starter" 2>&1 | Select-Object -Last 400
-          exit 0
+          Invoke-WebRequest https://raw.githubusercontent.com/onejs/one/main/source/packages/one-bundler/vendor/oxc/oxc.wasm.br -OutFile oxc.wasm.br
+          $bun = Resolve-Path bun-src/build/release/bun.exe
+          & $bun -e "const b=require('node:zlib').brotliDecompressSync(require('node:fs').readFileSync('oxc.wasm.br')); for (let i=0;i<6;i++) { new WebAssembly.Module(b); console.log('module', i) }"
+          if ($LASTEXITCODE -ne 0) { throw "bun.exe exited $LASTEXITCODE compiling oxc's Wasm" }
