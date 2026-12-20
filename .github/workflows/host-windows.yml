@@ -84,6 +84,8 @@ jobs:
           .\bun.exe --revision
           New-Item -ItemType Directory -Force out | Out-Null
           Copy-Item bun.exe out\bun.exe
+          Get-ChildItem -Filter *.pdb | Format-Table Name, Length
+          Copy-Item bun.pdb "$env:GITHUB_WORKSPACE\bun.pdb"
           & "$env:SystemRoot\System32\tar.exe" -czf "$env:GITHUB_WORKSPACE\bun-windows-x64.tgz" -C out bun.exe
           Get-FileHash -Algorithm SHA256 bun.exe, "$env:GITHUB_WORKSPACE\bun-windows-x64.tgz" | Format-Table -AutoSize | Out-String -Width 200
 
@@ -95,11 +97,11 @@ jobs:
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: bun-windows-x64-symbols
-          path: ${{ github.workspace }}/../bun-src/build/release/bun.pdb
+          path: bun.pdb
 
       # the One starter bundle crashes this host; run it under cdb with the matching symbols
       - name: Bundle One's starter under the debugger
-        if: github.event_name == 'workflow_dispatch'
+        if: always() && github.event_name == 'workflow_dispatch'
         working-directory: ..
         run: |
           git clone --depth 1 --branch windows-ci https://github.com/onejs/one.git one
