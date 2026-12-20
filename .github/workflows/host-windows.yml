@@ -83,6 +83,15 @@ jobs:
           path: ${{ env.BUN_BUILD_CACHE_DIR }}
           key: ${{ steps.cache.outputs.cache-primary-key }}
 
+      # One's bundler compiles oxc's Wasm more than once; upstream Bun on Windows does this six times without a fault
+      - name: Compile oxc's Wasm repeatedly
+        working-directory: ..
+        run: |
+          Invoke-WebRequest https://raw.githubusercontent.com/onejs/one/main/source/packages/one-bundler/vendor/oxc/oxc.wasm.br -OutFile oxc.wasm.br
+          $bun = Resolve-Path bun-src/build/release/bun.exe
+          & $bun -e "const b=require('node:zlib').brotliDecompressSync(require('node:fs').readFileSync('oxc.wasm.br')); for (let i=0;i<6;i++) { new WebAssembly.Module(b); console.log('module', i) }"
+          if ($LASTEXITCODE -ne 0) { throw "bun.exe exited $LASTEXITCODE compiling oxc's Wasm" }
+
       - name: Check and package
         working-directory: ../bun-src/build/release
         run: |
@@ -90,7 +99,7 @@ jobs:
           New-Item -ItemType Directory -Force out | Out-Null
           Copy-Item bun.exe out\bun.exe
           Get-ChildItem -Filter *.pdb | Format-Table Name, Length
-          Copy-Item bun.pdb "$env:GITHUB_WORKSPACE\bun.pdb"
+          Copy-Item (Get-ChildItem -Filter *.pdb | Select-Object -First 1).FullName "$env:GITHUB_WORKSPACE\bun.pdb"
           & "$env:SystemRoot\System32\tar.exe" -czf "$env:GITHUB_WORKSPACE\bun-windows-x64.tgz" -C out bun.exe
           Get-FileHash -Algorithm SHA256 bun.exe, "$env:GITHUB_WORKSPACE\bun-windows-x64.tgz" | Format-Table -AutoSize | Out-String -Width 200
 
@@ -103,12 +112,3 @@ jobs:
         with:
           name: bun-windows-x64-symbols
           path: bun.pdb
-
-      # One's bundler compiles oxc's Wasm more than once; upstream Bun on Windows does this six times without a fault
-      - name: Compile oxc's Wasm repeatedly
-        working-directory: ..
-        run: |
-          Invoke-WebRequest https://raw.githubusercontent.com/onejs/one/main/source/packages/one-bundler/vendor/oxc/oxc.wasm.br -OutFile oxc.wasm.br
-          $bun = Resolve-Path bun-src/build/release/bun.exe
-          & $bun -e "const b=require('node:zlib').brotliDecompressSync(require('node:fs').readFileSync('oxc.wasm.br')); for (let i=0;i<6;i++) { new WebAssembly.Module(b); console.log('module', i) }"
-          if ($LASTEXITCODE -ne 0) { throw "bun.exe exited $LASTEXITCODE compiling oxc's Wasm" }
