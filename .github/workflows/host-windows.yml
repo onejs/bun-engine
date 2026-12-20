@@ -23,6 +23,9 @@ jobs:
     env:
       BUN_BUILD_CACHE_DIR: ${{ github.workspace }}\..\bun-build-cache
     steps:
+      # the patch and bun's sources must keep LF endings for the patch to apply
+      - run: git config --global core.autocrlf false
+
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
         with:
           persist-credentials: false
