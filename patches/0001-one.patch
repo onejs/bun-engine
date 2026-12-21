@@ -1,3 +1,47 @@
+diff --git a/scripts/build/bun.ts b/scripts/build/bun.ts
+index b2f64c17006..baf89ff14c7 100644
+--- a/scripts/build/bun.ts
++++ b/scripts/build/bun.ts
+@@ -380,7 +380,7 @@ export function emitBun(n: Graph, cfg: Config, sources: Sources): BunOutput {
+   // undefined refs, the rlibs satisfy them (and `main`, via crt1.o) and in
+   // turn reference JSC/WTF, depLibs satisfies those. Every `#[no_mangle]`
+   // export the C++ side touches is reached from those roots.
+-  const shimInputs = emitShims(n, cfg);
++  emitShims(n, cfg);
+   const depLink = lazyDepObjects(cfg, depObjects);
+   const linkObjects = [...cxxObjects, ...cObjects, ...depLink.eager, ...rust.rlibs, ...windowsRes];
+   const ldflags = [...flags.ldflags, ...systemLibs(cfg)];
+@@ -388,7 +388,7 @@ export function emitBun(n: Graph, cfg: Config, sources: Sources): BunOutput {
+     libs: depLibs,
+     lazyObjects: depLink.lazy,
+     flags: ldflags,
+-    implicitInputs: [...linkImplicitInputs(n, cfg), ...shimInputs],
++    implicitInputs: linkImplicitInputs(n, cfg),
+     // Declare the maps the release link writes as side-products (`perf`
+     // symbolication on linux; the order file tracer's symbol table on windows).
+     linkerMapOutputs: linkerMapOutputs(cfg),
+diff --git a/scripts/build/compile.ts b/scripts/build/compile.ts
+index 326667f8630..8cac3222cac 100644
+--- a/scripts/build/compile.ts
++++ b/scripts/build/compile.ts
+@@ -15,7 +15,7 @@ import { assert } from "./error.ts";
+ import { btiScriptPath, usesBranchProtection } from "./flags.ts";
+ import type { BuildNode, Graph, Rule } from "./graph.ts";
+ import { quote } from "./shell.ts";
+-import { machoPostlinkCommand } from "./shims.ts";
++import { machoPostlinkCommand, machoPostlinkImplicitInputs } from "./shims.ts";
+ import { toolIdentityFile } from "./tools.ts";
+ 
+ // ---------------------------------------------------------------------------
+@@ -576,6 +576,8 @@ export function link(n: Graph, cfg: Config, out: string, objects: string[], opts
+     toolIdentityFile(cfg, "cxx"),
+     ...(cfg.ld !== "" ? [toolIdentityFile(cfg, "ld")] : []),
+     ...(usesBranchProtection(cfg) ? [btiScriptPath(cfg)] : []),
++    // the link rule runs macho-postlink after every link, WebKit's extractors included
++    ...machoPostlinkImplicitInputs(cfg),
+     ...(opts.implicitInputs ?? []),
+     ...(trimmable ? [...trimScripts(cfg), removableFeaturesJson(cfg), builtinUsesJson(cfg)] : []),
+     ...lazyInputs,
 diff --git a/scripts/build/config.ts b/scripts/build/config.ts
 index 5afad82fd1f..e46910641ec 100644
 --- a/scripts/build/config.ts
@@ -213,10 +257,19 @@ index e1896697134..c0df351504f 100644
  
  /**
 diff --git a/scripts/build/shims.ts b/scripts/build/shims.ts
-index 0fd46b7473d..e4a3cbdba3a 100644
+index 0fd46b7473d..ec1bb36b089 100644
 --- a/scripts/build/shims.ts
 +++ b/scripts/build/shims.ts
-@@ -11,14 +11,14 @@
+@@ -3,22 +3,21 @@
+  * work around toolchain or OS bugs.
+  *
+  * Each shim is a build edge (source → output), so it is rebuilt on
+- * change. `emitShims()` registers the edges and returns the
+- * implicit inputs to spread into the final link() call.
++ * change. `emitShims()` registers the edges; link() depends on them.
+  *
+  * Every shim MUST have an entry in workarounds.ts that fails configure
+  * once the upstream fix ships — see that file for the pattern.
   */
  
  import { resolve } from "node:path";
@@ -233,7 +286,7 @@ index 0fd46b7473d..e4a3cbdba3a 100644
   * Mach-O executable they produce (the linked bun-profile/bun-debug AND the
   * stripped bun):
   *
-@@ -41,7 +41,7 @@ import { toolIdentityFile } from "./tools.ts";
+@@ -41,7 +40,7 @@ import { toolIdentityFile } from "./tools.ts";
   * postlink $out ...`.
   */
  export function needsMachoPostlink(cfg: Config): boolean {
@@ -242,6 +295,31 @@ index 0fd46b7473d..e4a3cbdba3a 100644
  }
  
  /** Host-compiled fixup tool. Lives next to the executables it patches. */
+@@ -103,13 +102,11 @@ export function registerShimRules(n: Graph, cfg: Config): void {
+ }
+ 
+ /**
+- * Emit shim build edges and return the link's implicit inputs. Call before the link() call (emitBun).
++ * Emit shim build edges. Call before the link() call (emitBun).
+  *
+  * See scripts/build/workarounds.ts for the self-obsoleting check on each.
+  */
+-export function emitShims(n: Graph, cfg: Config): string[] {
+-  const implicitInputs: string[] = [];
+-
++export function emitShims(n: Graph, cfg: Config): void {
+   if (needsMachoPostlink(cfg)) {
+     // The link rule's command ends with `&& macho-postlink $out ...`
+     // (see machoPostlinkCommand), so the tool and the entitlements plist it
+@@ -121,8 +118,5 @@ export function emitShims(n: Graph, cfg: Config): string[] {
+       inputs: [resolve(cfg.cwd, "scripts", "build", "shims", "macho-postlink.c")],
+       implicitInputs: [toolIdentityFile(cfg, "cc")],
+     });
+-    implicitInputs.push(...machoPostlinkImplicitInputs(cfg));
+   }
+-
+-  return implicitInputs;
+ }
 diff --git a/scripts/build/tools.ts b/scripts/build/tools.ts
 index 2383ea9b93a..075a76e2303 100644
 --- a/scripts/build/tools.ts
