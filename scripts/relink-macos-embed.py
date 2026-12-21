@@ -10,9 +10,8 @@ root = Path(os.environ.get('BUN_ENGINE_WORK', Path.home() / '.cache/bun-engine')
 build = root / 'bun-src/build/darwin-release'
 out = root / 'embed-macos'
 out.mkdir(exist_ok=True)
-txt = (build / 'build.ninja').read_text().replace('$\n', '')
-line = next(x for x in txt.splitlines() if x.startswith('build bun-profile |'))
-inputs = line.split(': link ', 1)[1].split(' | ', 1)[0].split()
+# the eager link inputs bun's build hands its linker
+inputs = (build / 'bun-profile.rsp').read_text().split()
 (out / 'inputs.rsp').write_text('\n'.join(str((build / x).resolve()) for x in inputs))
 lazy = (build / 'bun-profile.lazy.rsp').read_text().split()
 (out / 'lazy.rsp').write_text('\n'.join(x if x.startswith('--') else str((build / x).resolve()) for x in lazy))
