@@ -315,6 +315,19 @@ index df7030682ac..bfc9d76a354 100644
      json.number("causes", causes.iter().flatten().count() as u64);
      ReportEntry::line(ExplainSet::JSON, json.finish())
  }
+diff --git a/src/codegen/builtins/host/features-web.builtins.ts b/src/codegen/builtins/host/features-web.builtins.ts
+index a92d86ca794..b8534877c62 100644
+--- a/src/codegen/builtins/host/features-web.builtins.ts
++++ b/src/codegen/builtins/host/features-web.builtins.ts
+@@ -31,6 +31,8 @@ const webSocketFeatures = ["WebSocket", "HttpClient", "Events", "Bodies", ...sec
+ const workerFeatures = [
+   "WorkerConstructor",
+   "Worker",
++  // a worker's execArgv can turn on --cpu-prof and --heap-prof
++  "Profilers",
+   "MessageChannel",
+   "StructuredClone",
+   "Events",
 diff --git a/src/css/css_parser.rs b/src/css/css_parser.rs
 index 62939c50999..b9c8bba3a9b 100644
 --- a/src/css/css_parser.rs
