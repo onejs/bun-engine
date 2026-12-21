@@ -14,6 +14,10 @@ on:
         description: Build this Bun commit instead of BUN_COMMIT (for comparison)
         type: string
         default: ''
+      build_args:
+        description: Extra scripts/build.ts flags (for comparison builds)
+        type: string
+        default: ''
 
 permissions:
   contents: read
@@ -79,7 +83,7 @@ jobs:
           . .\scripts\vs-shell.ps1
           clang-cl --version
           bun install --frozen-lockfile
-          bun scripts/build.ts --profile=release --build-dir=build/release
+          bun scripts/build.ts --profile=release --build-dir=build/release ${{ inputs.build_args }}
 
       - uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         if: always() && steps.cache.outputs.cache-hit != 'true'
