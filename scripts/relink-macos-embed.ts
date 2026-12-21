@@ -41,28 +41,9 @@ const parseRsp = (file: string) =>
     .map((p) => p.replace(/^"(.*)"$/, "$1"))
     .map((path) => (path.startsWith("--") ? path : resolve(build, path)));
 
-let inputs: string[];
-let lazy: string[];
-if (existsSync(join(build, "bun-profile.rsp"))) {
-  inputs = parseRsp(join(build, "bun-profile.rsp"));
-  const lazyFile = join(build, "bun-profile.lazy.rsp");
-  lazy = existsSync(lazyFile) ? parseRsp(lazyFile) : [];
-} else {
-  const ninja = readFileSync(join(build, "build.ninja"), "utf8").replaceAll(
-    "$\n",
-    "",
-  );
-  const link = ninja.match(/^(build bun-profile \|.*)\n  ldflags = .*\n  lazy = *(?:-Wl,@(.+))?$/m);
-  if (!link) throw new Error("missing runtime link");
-  const [, edge, lazyResponseFile] = link;
-  inputs = edge
-    .split(/:\s+link\s+/)[1]
-    .split(/\s+\|\|?\s+/)[0]
-    .trim()
-    .split(/\s+/)
-    .map((path) => resolve(build, path));
-  lazy = lazyResponseFile ? parseRsp(join(build, lazyResponseFile)) : [];
-}
+const inputs = parseRsp(join(build, "bun-profile.rsp"));
+const lazyFile = join(build, "bun-profile.lazy.rsp");
+const lazy = existsSync(lazyFile) ? parseRsp(lazyFile) : [];
 writeFileSync(join(out, "inputs.rsp"), inputs.join("\n"));
 writeFileSync(join(out, "lazy.rsp"), lazy.join("\n"));
 const toolchain = process.env.BUN_TOOLCHAIN_LLVM;

@@ -18,7 +18,7 @@ if [[ $(cat .git/bun-engine-patches 2>/dev/null) != "$series" ]]; then
 fi
 
 if [[ ${BUN_ENGINE_ARCH:-arm64} == arm64 ]]; then
-  webkit=$(sed -nE 's/^export const WEBKIT_VERSION = "([0-9a-f]{40})";$/\1/p' scripts/build/deps/webkit.ts)
+  webkit=$(sed -nE 's/^export const WEBKIT_VERSION = "autobuild-([0-9a-f]{40})";$/\1/p' scripts/build/deps/webkit.ts)
   test -n "$webkit"
   if [[ ! -d "$WORK/webkit/.git" ]]; then
     git init "$WORK/webkit"
