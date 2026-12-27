@@ -129,8 +129,6 @@ ModuleGraph
 DataFileLoaders
 ProcessReport
 ProcessExecArgv
-ProcessUsage
-ProcessControl
 ProcessExecve
 ProcessKill
 ProcessOpenStdin
@@ -146,10 +144,7 @@ ConsoleConstructor
 ConsoleTable
 EscapeHtml
 ShadowRealm
-Temporal
-LegacyEncodings
 ProcessBinding
-ProcessInformation
 ProcessListenerRemoval
 ProcessListeners
 ProcessOutputStreams
@@ -157,7 +152,6 @@ ProcessStdin
 ProcessStdout
 SelfCheckOperations
 SqliteExtensions
-StringHTML
 Diff
 OrderRecorder
 NodeZlibZip
